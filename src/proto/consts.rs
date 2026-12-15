@@ -1,7 +1,8 @@
 //! Constants copied from spice-protocol (`spice/protocol.h`, `spice/enums.h`,
 //! `spice/macros.h`), https://gitlab.freedesktop.org/spice/spice-protocol,
 //! licensed under the BSD 3-clause license (Copyright (C) 2009 Red Hat, Inc.).
-//! Only what the link handshake and framing need; add more as channels are implemented.
+//! Only what the link handshake, framing and implemented channels need; add more as needed.
+//! Message layouts: `spice.proto` of spice-common (https://gitlab.freedesktop.org/spice/spice-common).
 
 /// `SPICE_MAGIC_CONST("REDQ")`: the four bytes `REDQ` in memory order, read as little-endian.
 pub const SPICE_MAGIC: u32 = u32::from_le_bytes(*b"REDQ");
@@ -25,3 +26,45 @@ pub const SPICE_LINK_ERR_PERMISSION_DENIED: u32 = 7;
 
 /// `SPICE_CHANNEL_MAIN`.
 pub const SPICE_CHANNEL_MAIN: u8 = 1;
+/// `SPICE_CHANNEL_DISPLAY`.
+pub const SPICE_CHANNEL_DISPLAY: u8 = 2;
+/// `SPICE_CHANNEL_CURSOR`.
+pub const SPICE_CHANNEL_CURSOR: u8 = 4;
+/// `SPICE_CHANNEL_PLAYBACK`.
+pub const SPICE_CHANNEL_PLAYBACK: u8 = 5;
+
+/// Base channel, server to client (`SPICE_MSG_*`).
+pub const SPICE_MSG_SET_ACK: u16 = 3;
+pub const SPICE_MSG_PING: u16 = 4;
+/// Base channel, client to server (`SPICE_MSGC_*`).
+pub const SPICE_MSGC_ACK_SYNC: u16 = 1;
+pub const SPICE_MSGC_ACK: u16 = 2;
+pub const SPICE_MSGC_PONG: u16 = 3;
+
+/// Main channel, server to client (`SPICE_MSG_MAIN_*`).
+pub const SPICE_MSG_MAIN_INIT: u16 = 103;
+pub const SPICE_MSG_MAIN_CHANNELS_LIST: u16 = 104;
+pub const SPICE_MSG_MAIN_MOUSE_MODE: u16 = 105;
+pub const SPICE_MSG_MAIN_AGENT_CONNECTED: u16 = 107;
+pub const SPICE_MSG_MAIN_AGENT_DISCONNECTED: u16 = 108;
+pub const SPICE_MSG_MAIN_AGENT_TOKEN: u16 = 110;
+pub const SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS: u16 = 115;
+/// Main channel, client to server (`SPICE_MSGC_MAIN_*`).
+pub const SPICE_MSGC_MAIN_ATTACH_CHANNELS: u16 = 104;
+pub const SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST: u16 = 105;
+pub const SPICE_MSGC_MAIN_AGENT_START: u16 = 106;
+
+/// `SPICE_MAIN_CAP_*` bit indices.
+pub const SPICE_MAIN_CAP_NAME_AND_UUID: u32 = 1;
+pub const SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS: u32 = 2;
+
+/// `SPICE_MOUSE_MODE_CLIENT`.
+pub const SPICE_MOUSE_MODE_CLIENT: u16 = 1 << 1;
+
+/// Display channel: `SPICE_MSG_DISPLAY_DRAW_COPY` and `SPICE_MSGC_DISPLAY_INIT`.
+pub const SPICE_MSG_DISPLAY_DRAW_COPY: u16 = 304;
+pub const SPICE_MSGC_DISPLAY_INIT: u16 = 101;
+
+/// Playback channel: `SPICE_MSG_PLAYBACK_MODE` and `SPICE_AUDIO_DATA_MODE_*`.
+pub const SPICE_MSG_PLAYBACK_MODE: u16 = 102;
+pub const SPICE_AUDIO_DATA_MODE_RAW: u8 = 1;
