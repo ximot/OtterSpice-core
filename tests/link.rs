@@ -117,7 +117,7 @@ async fn link_rejects_bad_magic_and_result_error() {
     tokio::spawn(async move {
         // link header (16) + SpiceLinkMess (18) + one common cap (4), then the ticket
         server.read_exact(&mut [0u8; 38]).await.unwrap();
-        server.write_all(&reply(0, &[], &[])).await.unwrap();
+        server.write_all(&reply(0, &[0b1000], &[])).await.unwrap();
         server
             .read_exact(&mut [0u8; SPICE_TICKET_BYTES])
             .await
@@ -157,4 +157,39 @@ fn fixture_key_matches_public_der() {
         key.to_public_key(),
         PublicKey::from_public_key_der(PUB_DER).unwrap()
     );
+}
+
+#[tokio::test]
+async fn link_requires_mini_header() {
+    for common in [&[][..], &[0b0111][..]] {
+        let (mut client, mut server) = duplex(4096);
+        let r = reply(0, common, &[]);
+        tokio::spawn(async move {
+            server.write_all(&r).await.unwrap();
+            let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+        });
+        let e = link(&mut client, 0, SPICE_CHANNEL_MAIN, 0, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SpiceError::Malformed(_)), "{e:?}");
+    }
+}
+
+#[tokio::test]
+async fn link_error_in_short_reply() {
+    let (mut client, mut server) = duplex(4096);
+    tokio::spawn(async move {
+        // header + only the 4-byte error code
+        let mut r = b"REDQ".to_vec();
+        r.extend(2u32.to_le_bytes());
+        r.extend(2u32.to_le_bytes());
+        r.extend(4u32.to_le_bytes());
+        r.extend(SPICE_LINK_ERR_PERMISSION_DENIED.to_le_bytes());
+        server.write_all(&r).await.unwrap();
+        let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+    });
+    let e = link(&mut client, 0, SPICE_CHANNEL_MAIN, 0, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SpiceError::Link(7)), "{e:?}");
 }

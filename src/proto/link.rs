@@ -67,11 +67,12 @@ where
     }
     let mut reply = vec![0; size as usize];
     s.read_exact(&mut reply).await?;
+    // An error reply may be truncated; report its code before judging the length.
+    if reply.len() >= 4 && le32(&reply, 0) != SPICE_LINK_ERR_OK {
+        return Err(SpiceError::Link(le32(&reply, 0)));
+    }
     if reply.len() < LINK_REPLY_BYTES {
         return Err(SpiceError::Malformed("short link reply"));
-    }
-    if le32(&reply, 0) != SPICE_LINK_ERR_OK {
-        return Err(SpiceError::Link(le32(&reply, 0)));
     }
     let pubkey = &reply[4..4 + SPICE_TICKET_PUBKEY_BYTES];
     let caps_at = 4 + SPICE_TICKET_PUBKEY_BYTES;
@@ -94,6 +95,14 @@ where
         .map(|c| u32::from_le_bytes(*c))
         .collect();
     let (server_common_caps, server_channel_caps) = caps.split_at(n_common);
+
+    // Without MINI_HEADER the server would use the 18-byte SpiceDataHeader and framing desyncs.
+    if server_common_caps
+        .first()
+        .is_none_or(|w| w & (1 << SPICE_COMMON_CAP_MINI_HEADER) == 0)
+    {
+        return Err(SpiceError::Malformed("server lacks MINI_HEADER"));
+    }
 
     // Ticketing is disabled on the Incus side, but the server still reads a ticket: an
     // encrypted empty password (just the NUL) works for both cases.
