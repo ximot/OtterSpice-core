@@ -17,6 +17,8 @@ use tokio_tungstenite::{
     tungstenite::{Bytes, Error as WsError, Message},
 };
 
+/// Callers must `flush()` after writing: `poll_write` queues the frame and only tries a
+/// best-effort flush, so a write may otherwise sit in the websocket buffer.
 pub struct SpiceStream {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     /// Unread tail of the last binary frame.

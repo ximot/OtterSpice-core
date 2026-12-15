@@ -12,7 +12,7 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use url::{Position, Url};
 
-use super::tofu::{Tls, fingerprint};
+use super::tofu::{Tls, classify, fingerprint};
 use crate::transport::SpiceStream;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,8 +22,9 @@ pub struct IncusRemote {
     pub url: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-    /// SHA-256 (lowercase hex) of the trusted server certificate. `None` means not yet
-    /// trusted: every connection is refused until the user pins one (see `probe_fingerprint`).
+    /// SHA-256 of the trusted server certificate (hex; `:` separators and case are ignored).
+    /// `None` means not yet trusted: connections fail with `NotPinned` until the user pins one
+    /// (see `probe_fingerprint`).
     pub pinned_sha256: Option<String>,
 }
 
@@ -39,6 +40,9 @@ pub struct Vm {
 pub enum IncusError {
     #[error("server certificate changed: expected {expected}, got {actual}")]
     CertMismatch { expected: String, actual: String },
+    /// First connection: no fingerprint pinned yet. Show `actual` to the user (TOFU prompt).
+    #[error("server certificate {actual} is not pinned yet")]
+    NotPinned { actual: String },
     #[error("not authorized (client certificate not trusted by the server)")]
     Unauthorized,
     #[error("instance is not running")]
@@ -77,7 +81,7 @@ async fn tls_connect(tls: &Tls, url: &Url) -> Result<TlsStream<TcpStream>, Incus
     timeout(TIMEOUT, conn)
         .await
         .map_err(|_| io_err("timed out"))?
-        .map_err(|e| tls.classify(&e))
+        .map_err(|e| classify(&e))
 }
 
 /// SHA-256 of the server's certificate, taken without verification, for the TOFU prompt.
@@ -224,7 +228,7 @@ async fn ws_connect(tls: &Tls, mut url: Url) -> Result<Ws, IncusError> {
     )
     .await
     .map_err(|_| io_err("websocket connect timed out"))?
-    .map_err(|e| tls.classify(&e))?;
+    .map_err(|e| classify(&e))?;
     Ok(ws)
 }
 

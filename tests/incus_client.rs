@@ -265,10 +265,10 @@ async fn tofu_accepts_pinned_cert() {
 #[tokio::test]
 async fn unpinned_remote_is_rejected() {
     let s = start(Console::Ok).await;
-    assert!(matches!(
-        list_vms(&s.remote(None)).await,
-        Err(IncusError::CertMismatch { .. })
-    ));
+    match list_vms(&s.remote(None)).await {
+        Err(IncusError::NotPinned { actual }) => assert_eq!(actual, s.server_cert.fp()),
+        r => panic!("expected NotPinned, got {r:?}"),
+    }
 }
 
 #[tokio::test]
@@ -311,4 +311,27 @@ async fn open_console_streams_and_keeps_control_open() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("control websocket not closed after dropping ConsoleOp");
+}
+
+#[tokio::test]
+async fn pin_with_colons_and_uppercase_matches() {
+    let s = start(Console::Ok).await;
+    let fp = s.server_cert.fp();
+    let pretty = fp
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap().to_uppercase())
+        .collect::<Vec<_>>()
+        .join(":");
+    assert_eq!(list_vms(&s.remote(Some(pretty))).await.unwrap(), vec![vm()]);
+}
+
+#[tokio::test]
+async fn concurrent_mismatches_each_report_cert_mismatch() {
+    let s = start(Console::Ok).await;
+    let remote = s.remote(Some(Cert::new().fp()));
+    let results = futures_util::future::join_all((0..8).map(|_| list_vms(&remote))).await;
+    for r in results {
+        assert!(matches!(r, Err(IncusError::CertMismatch { .. })), "{r:?}");
+    }
 }
