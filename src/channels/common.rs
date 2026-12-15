@@ -10,6 +10,8 @@ pub struct Outgoing {
 }
 
 /// Per-channel ACK window, as spice-gtk counts it: 0 means no window announced yet.
+/// A SET_ACK with `window == 0` therefore turns ACKs off again (still answered with ACK_SYNC),
+/// exactly like spice-gtk, whose countdown is skipped while it is 0.
 #[derive(Debug, Default)]
 pub struct AckState {
     window: u32,

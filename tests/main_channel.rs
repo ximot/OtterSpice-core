@@ -204,3 +204,13 @@ fn recorded_playback_mode_is_raw() {
         SPICE_AUDIO_DATA_MODE_RAW
     );
 }
+
+#[test]
+fn set_ack_with_zero_window_disables_acks() {
+    let mut ack = AckState::default();
+    common::handle((SPICE_MSG_SET_ACK, &u32s(&[1, 2])), &mut ack).unwrap();
+    // window 0 is still answered with ACK_SYNC but turns ACKs off, like spice-gtk
+    let out = common::handle((SPICE_MSG_SET_ACK, &u32s(&[2, 0])), &mut ack).unwrap();
+    assert_eq!(types(&out), [SPICE_MSGC_ACK_SYNC]);
+    assert!((0..50).all(|_| common::handle((200, &[]), &mut ack).unwrap().is_empty()));
+}

@@ -129,3 +129,13 @@ async fn records_main_and_display_over_unix_socket() {
     assert!(out.join("display/0001-304.bin").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn draw_copy_image_type_survives_hostile_clip_counts() {
+    use otterspice_core::recorder::draw_copy_image_type;
+    // clip type RECTS with num_rects = u32::MAX must not overflow or panic
+    let mut b = vec![0u8; 20];
+    b.push(1);
+    b.extend(u32::MAX.to_le_bytes());
+    assert_eq!(draw_copy_image_type(&b), None);
+}

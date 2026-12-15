@@ -59,9 +59,9 @@ pub fn draw_copy_image_type(b: &[u8]) -> Option<u8> {
     // surface_id(4) + box(16), clip type(1) [+ num_rects(4) + rects]
     let mut p = 21;
     if *b.get(20)? == 1 {
-        p += 4 + 16 * at(21)? as usize;
+        p = (at(21)? as usize).checked_mul(16)?.checked_add(p + 4)?;
     }
-    b.get(at(p)? as usize + 8).copied()
+    b.get((at(p)? as usize).checked_add(8)?).copied()
 }
 
 fn display_init() -> Outgoing {
