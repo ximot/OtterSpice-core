@@ -1,0 +1,24 @@
+{
+  "type": "sync",
+  "status": "Success",
+  "status_code": 200,
+  "operation": "",
+  "error_code": 0,
+  "error": "",
+  "metadata": [
+    {
+      "name": "Ubuntu",
+      "project": "default",
+      "status": "Running",
+      "location": "none",
+      "type": "virtual-machine"
+    },
+    {
+      "name": "web",
+      "project": "default",
+      "status": "Running",
+      "location": "none",
+      "type": "container"
+    }
+  ]
+}
