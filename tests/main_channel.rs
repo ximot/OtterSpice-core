@@ -122,6 +122,14 @@ fn main_tracks_channels_mouse_mode_and_agent() {
 }
 
 #[test]
+fn duplicate_channels_are_listed_once() {
+    let mut st = MainState::default();
+    let list = [&4u32.to_le_bytes()[..], &[2, 0, 3, 0, 2, 0, 3, 0]].concat();
+    handle_main((SPICE_MSG_MAIN_CHANNELS_LIST, &list), &mut st).unwrap();
+    assert_eq!(st.channels, [(2, 0), (3, 0)]);
+}
+
+#[test]
 fn main_rejects_truncated_messages() {
     let mut st = MainState::default();
     assert!(handle_main((SPICE_MSG_MAIN_INIT, &[0; 8]), &mut st).is_err());

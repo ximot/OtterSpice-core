@@ -63,11 +63,14 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
                 .checked_mul(2)
                 .and_then(|len| b.get(4..4usize.checked_add(len)?))
                 .ok_or(SpiceError::Malformed("short CHANNELS_LIST"))?;
+            // a (type, id) listed twice is linked once
+            let mut seen = std::collections::HashSet::new();
             st.channels = list
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|c| (c[0], c[1]))
+                .filter(|c| seen.insert(*c))
                 .collect();
         }
         SPICE_MSG_MAIN_MOUSE_MODE => {
