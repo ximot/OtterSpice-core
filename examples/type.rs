@@ -19,7 +19,7 @@ use otterspice_core::{
         main::{MainState, handle_main},
     },
     incus::{IncusRemote, Vm, open_console, probe_fingerprint},
-    keymap::mac_keycode_to_scancode,
+    keymap::{KeymapOptions, mac_keycode_to_scancode_with},
     proto::{consts::*, link, read_msg, write_msg},
     surface::Surface,
 };
@@ -210,7 +210,7 @@ async fn main() -> Res<()> {
     sleep(Duration::from_secs(1)).await;
 
     let send = |msgs: Vec<Outgoing>| msgs.into_iter().for_each(|m| out_tx.send(m).unwrap());
-    let key = |kc: u16| mac_keycode_to_scancode(kc).unwrap();
+    let key = |kc: u16| mac_keycode_to_scancode_with(kc, KeymapOptions::default()).unwrap();
     let tap = |kc: u16| {
         let sc = key(kc);
         out_tx.send(key_down(sc).unwrap()).unwrap();
@@ -218,12 +218,12 @@ async fn main() -> Res<()> {
     };
     // Sync the host's lock state (Caps Lock off) as on focus.
     out_tx.send(inputs.lock().unwrap().key_modifiers(0).unwrap())?;
-    // AltGr+A: [DOWN e038, DOWN 1e, UP 1e, UP e038]
-    out_tx.send(key_down(key(0x3D)).unwrap())?;
+    // Left Option (AltGr by default) + A: [DOWN e038, DOWN 1e, UP 1e, UP e038]
+    out_tx.send(key_down(key(0x3A)).unwrap())?;
     sleep(Duration::from_millis(50)).await;
     tap(0x00);
     sleep(Duration::from_millis(50)).await;
-    out_tx.send(key_up(key(0x3D)).unwrap())?;
+    out_tx.send(key_up(key(0x3A)).unwrap())?;
     sleep(Duration::from_millis(100)).await;
     for kc in [0x00u16, 0x0B, 0x08, 0x24] {
         // a, b, c, Return

@@ -10,7 +10,10 @@ use otterspice_core::{
         cursor::{CursorState, handle_cursor},
         inputs::{InputsState, MODIFIER_CAPS_LOCK, MouseButton, handle_inputs, key_down, key_up},
     },
-    keymap::{KEYMAP, break_code, mac_keycode_to_scancode, wire_code},
+    keymap::{
+        KEYMAP, KeymapOptions, break_code, mac_keycode_to_scancode, mac_keycode_to_scancode_with,
+        wire_code,
+    },
 };
 
 // enums.h: SPICE_MSGC_INPUTS_*, SPICE_MSG_INPUTS_*, SPICE_MSG_CURSOR_*.
@@ -67,6 +70,31 @@ fn polish_altgr() {
             msg(KEY_UP, &[0xE0, 0xB8, 0, 0]),
         ]
     );
+}
+
+#[test]
+fn left_option_is_altgr_by_default() {
+    let on = KeymapOptions::default();
+    assert!(on.option_as_altgr);
+    let off = KeymapOptions {
+        option_as_altgr: false,
+    };
+    // kVK_Option 0x3A, kVK_RightOption 0x3D, kVK_ANSI_A 0x00
+    let a = mac_keycode_to_scancode_with(0x00, on).unwrap();
+    for opt_kc in [0x3A, 0x3D] {
+        let opt = mac_keycode_to_scancode_with(opt_kc, on).unwrap();
+        let seq = [opt, a, break_code(a), break_code(opt)];
+        assert_eq!(seq, [0xE038, 0x1E, 0x9E, 0xE0B8], "kVK {opt_kc:#x}");
+    }
+    // Off: left Option is LAlt (Alt+A), right Option stays AltGr; the table itself is unchanged.
+    assert_eq!(mac_keycode_to_scancode_with(0x3A, off), Some(0x38));
+    assert_eq!(mac_keycode_to_scancode_with(0x3D, off), Some(0xE038));
+    assert_eq!(mac_keycode_to_scancode(0x3A), Some(0x38));
+    // Other keys are not affected.
+    for &(kc, sc) in KEYMAP.iter().filter(|&&(kc, _)| kc != 0x3A) {
+        assert_eq!(mac_keycode_to_scancode_with(kc, on), Some(sc));
+    }
+    assert_eq!(mac_keycode_to_scancode_with(0x3F, on), None);
 }
 
 #[test]
@@ -465,6 +493,12 @@ fn cursor_mono_becomes_bgra() {
     assert_eq!(px(2), [0, 0, 0, 0]); // and 1 xor 0
     assert_eq!(px(3), [255, 255, 255, 255]); // and 1 xor 1 (invert)
 
+    // Trailing bytes after the two masks are ignored, not a reason to drop the cursor.
+    let mut longer = data.clone();
+    longer.extend([0xAA; 5]);
+    handle_cursor((CURSOR_SET, &set_msg(1, 8, 8, &longer)), &mut st).unwrap();
+    assert_eq!(st.shape.as_ref().unwrap().bgra, s.bgra);
+
     // Too short a mask is malformed, not a panic.
     assert!(handle_cursor((CURSOR_SET, &set_msg(1, 8, 8, &data[..15])), &mut st).is_err());
 }
@@ -488,4 +522,38 @@ fn cursor_bad_input_is_bounded() {
     let big = vec![0u8; 300 * 300 * 4];
     handle_cursor((CURSOR_SET, &set_msg(0, 300, 300, &big)), &mut st).unwrap();
     assert!(st.shape.is_none());
+}
+
+#[test]
+fn undecoded_cursor_stays_cached_as_undecoded() {
+    // CACHE_ME (flags 2) cursors this client does not decode: COLOR16 and an oversized ALPHA.
+    // A later FROM_CACHE must keep the default cursor (visible), not hide it as a cache miss.
+    let cached = |ty: u8, w: u16, h: u16, id: u64, data: &[u8]| {
+        let mut m = set_msg(ty, w, h, data);
+        m[5] = 2; // flags = CACHE_ME
+        m[7..15].copy_from_slice(&id.to_le_bytes());
+        m
+    };
+    let from_cache = |id: u64| {
+        let mut m = set_msg(0, 2, 2, &[]);
+        m[5] = 4; // flags = FROM_CACHE
+        m[7..15].copy_from_slice(&id.to_le_bytes());
+        m
+    };
+    let mut st = CursorState::default();
+    handle_cursor((CURSOR_SET, &cached(6, 2, 2, 7, &[0; 64])), &mut st).unwrap();
+    handle_cursor(
+        (CURSOR_SET, &cached(0, 300, 300, 8, &vec![0; 300 * 300 * 4])),
+        &mut st,
+    )
+    .unwrap();
+    for id in [7, 8] {
+        handle_cursor((CURSOR_SET, &set_msg(0, 1, 1, &[1, 2, 3, 4])), &mut st).unwrap();
+        assert!(st.shape.is_some());
+        handle_cursor((CURSOR_SET, &from_cache(id)), &mut st).unwrap();
+        assert!(st.shape.is_none() && st.visible, "id {id}");
+    }
+    // An id never cached is still a miss and hides.
+    handle_cursor((CURSOR_SET, &from_cache(9)), &mut st).unwrap();
+    assert!(!st.visible);
 }

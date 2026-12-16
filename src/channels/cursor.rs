@@ -49,7 +49,8 @@ pub struct CursorState {
     pub visible: bool,
     /// Last position the server reported (INIT, SET, MOVE); only meaningful in server mouse mode.
     pub position: (i16, i16),
-    cache: HashMap<u64, CursorImage>,
+    /// `None` marks a cached cursor this client does not decode.
+    cache: HashMap<u64, Option<CursorImage>>,
 }
 
 fn le16(b: &[u8], at: usize) -> Result<u16, SpiceError> {
@@ -73,7 +74,6 @@ fn mono_to_bgra(width: usize, height: usize, data: &[u8]) -> Result<Vec<u8>, Spi
         .ok_or(SpiceError::Malformed("mono cursor too large"))?;
     let (and, xor) = data
         .get(..plane.saturating_mul(2))
-        .filter(|d| d.len() == plane * 2)
         .map(|d| d.split_at(plane))
         .ok_or(SpiceError::Malformed("short mono cursor"))?;
     let bit = |m: &[u8], x: usize, y: usize| m[y * bpl + x / 8] & (0x80 >> (x % 8)) != 0;
@@ -149,32 +149,39 @@ impl CursorState {
         let hot = (le16(b, 15)?.min(width), le16(b, 17)?.min(height));
         let data = &b[19..];
         if flags & FLAG_FROM_CACHE != 0 {
-            let hit = self.cache.get(&unique).cloned();
-            return Ok((hit.map_or(Parsed::CacheMiss, Parsed::Image), hot));
-        }
-        if width > MAX_CURSOR_DIMENSION || height > MAX_CURSOR_DIMENSION {
-            return Ok((Parsed::Undecoded, hot));
+            let parsed = match self.cache.get(&unique) {
+                Some(Some(img)) => Parsed::Image(img.clone()),
+                Some(None) => Parsed::Undecoded,
+                None => Parsed::CacheMiss,
+            };
+            return Ok((parsed, hot));
         }
         let (w, h) = (usize::from(width), usize::from(height));
-        let bgra = match ty {
-            TYPE_ALPHA => data
-                .get(..w * h * 4)
-                .ok_or(SpiceError::Malformed("short alpha cursor"))?
-                .to_vec(),
-            TYPE_MONO => mono_to_bgra(w, h, data)?,
-            _ => return Ok((Parsed::Undecoded, hot)),
+        let bgra = if width > MAX_CURSOR_DIMENSION || height > MAX_CURSOR_DIMENSION {
+            None
+        } else {
+            match ty {
+                TYPE_ALPHA => Some(
+                    data.get(..w * h * 4)
+                        .ok_or(SpiceError::Malformed("short alpha cursor"))?
+                        .to_vec(),
+                ),
+                TYPE_MONO => Some(mono_to_bgra(w, h, data)?),
+                _ => None,
+            }
         };
-        let image = CursorImage {
+        let image = bgra.map(|v| CursorImage {
             width,
             height,
-            bgra: bgra.into(),
-        };
+            bgra: v.into(),
+        });
+        // An undecoded cursor is cached as such, so a later FROM_CACHE keeps the default cursor.
         if flags & FLAG_CACHE_ME != 0
             && (self.cache.len() < MAX_CACHED || self.cache.contains_key(&unique))
         {
             self.cache.insert(unique, image.clone());
         }
-        Ok((Parsed::Image(image), hot))
+        Ok((image.map_or(Parsed::Undecoded, Parsed::Image), hot))
     }
 
     fn set_cursor(&mut self, b: &[u8], at: usize, visible: bool) -> Result<(), SpiceError> {

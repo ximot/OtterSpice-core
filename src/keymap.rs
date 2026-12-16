@@ -123,9 +123,37 @@ pub const KEYMAP: &[(u16, u32)] = &[
     (0x7E, 0xE048), // Up
 ];
 
-/// PC scancode for a macOS virtual keycode, `None` for keys with no PC equivalent.
+/// PC scancode for a macOS virtual keycode straight from [`KEYMAP`] (kVK_Option is left Alt), `None` for keys with no PC equivalent.
 pub fn mac_keycode_to_scancode(kc: u16) -> Option<u32> {
     KEYMAP.iter().find(|&&(k, _)| k == kc).map(|&(_, sc)| sc)
+}
+
+/// Host-side choices applied on top of [`KEYMAP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeymapOptions {
+    /// Treat both Option keys as AltGr (`0xE038`). Linux layouts like `pl` produce ą/ś/ż only
+    /// with the right Alt, while Mac users press either Option key. When false, kVK_Option is
+    /// left Alt (`0x38`). Default true.
+    pub option_as_altgr: bool,
+}
+
+impl Default for KeymapOptions {
+    fn default() -> Self {
+        KeymapOptions {
+            option_as_altgr: true,
+        }
+    }
+}
+
+const KVK_OPTION: u16 = 0x3A;
+const SC_RIGHT_ALT: u32 = 0xE038;
+
+/// [`mac_keycode_to_scancode`] with `opts` applied: use this one for live key events.
+pub fn mac_keycode_to_scancode_with(kc: u16, opts: KeymapOptions) -> Option<u32> {
+    if opts.option_as_altgr && kc == KVK_OPTION {
+        return Some(SC_RIGHT_ALT);
+    }
+    mac_keycode_to_scancode(kc)
 }
 
 /// The release code of a make code: bit 7 of the scancode byte (`0x1E` -> `0x9E`, `0xE038` ->
