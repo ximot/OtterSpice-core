@@ -18,7 +18,8 @@ use tokio::{
 
 use crate::{
     channels::{
-        common::{self, AckState, Outgoing},
+        common::{self, AckState},
+        display::display_init,
         main::{MainState, handle_main},
     },
     proto::{SpiceError, consts::*, link, read_msg, write_msg},
@@ -74,20 +75,6 @@ fn caps_for(ty: u8) -> &'static [u32] {
         &DISPLAY
     } else {
         &[]
-    }
-}
-
-fn display_init() -> Outgoing {
-    // SpiceMsgcDisplayInit (packed): pixmap_cache_id u8, pixmap_cache_size i64 pixels,
-    // glz_dictionary_id u8, glz_dictionary_window_size i32 pixels. spice-gtk sizes these in
-    // bytes / 4; 64 MiB cache and 16 MiB window.
-    let mut body = vec![1u8];
-    body.extend(((64i64 << 20) / 4).to_le_bytes());
-    body.push(1);
-    body.extend(((16i32 << 20) / 4).to_le_bytes());
-    Outgoing {
-        ty: SPICE_MSGC_DISPLAY_INIT,
-        body,
     }
 }
 
