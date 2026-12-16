@@ -74,8 +74,10 @@ pub const SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
 pub const SPICE_IMAGE_COMPRESSION_LZ: u8 = 6;
 
 /// Playback channel: `SPICE_MSG_PLAYBACK_MODE` and `SPICE_AUDIO_DATA_MODE_*`.
+pub const SPICE_MSG_PLAYBACK_DATA: u16 = 101;
 pub const SPICE_MSG_PLAYBACK_MODE: u16 = 102;
 pub const SPICE_MSG_PLAYBACK_START: u16 = 103;
+pub const SPICE_MSG_PLAYBACK_STOP: u16 = 104;
 pub const SPICE_AUDIO_DATA_MODE_RAW: u8 = 1;
 
 /// Inputs channel, server to client (`SPICE_MSG_INPUTS_*`).

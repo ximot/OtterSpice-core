@@ -40,7 +40,7 @@ fn pcm(s: &[i16]) -> Vec<u8> {
 }
 
 fn run(st: &mut PlaybackState, ty: u16, b: &[u8]) -> Vec<AudioEvent> {
-    handle_playback((ty, b), st).unwrap()
+    handle_playback((ty, b), st)
 }
 
 #[test]
@@ -105,11 +105,40 @@ fn odd_byte_count_drops_trailing_byte() {
 }
 
 #[test]
-fn short_messages_are_errors_not_panics() {
+fn short_messages_are_dropped_not_errors() {
     let mut st = PlaybackState::default();
-    for (ty, b) in [(START, vec![1; 9]), (DATA, vec![1; 3]), (MODE, vec![1; 5])] {
-        assert!(handle_playback((ty, &b), &mut st).is_err(), "type {ty}");
+    // not playing: short DATA is silently ignored
+    assert!(run(&mut st, DATA, &[1; 3]).is_empty());
+    for (ty, b) in [(START, vec![1; 9]), (MODE, vec![1; 5])] {
+        assert!(
+            matches!(run(&mut st, ty, &b).as_slice(), [AudioEvent::Dropped(_)]),
+            "type {ty}"
+        );
     }
+    // playing: short DATA is dropped, state intact
+    run(&mut st, START, &start(2, 1, 48000));
+    assert!(matches!(
+        run(&mut st, DATA, &[1; 3]).as_slice(),
+        [AudioEvent::Dropped(_)]
+    ));
+    assert!(matches!(
+        run(&mut st, MODE, &[1; 5]).as_slice(),
+        [AudioEvent::Dropped(_)]
+    ));
+    assert_eq!(
+        run(&mut st, DATA, &data(&pcm(&[5]))),
+        [AudioEvent::AudioData(vec![5])]
+    );
+}
+
+#[test]
+fn mode_switch_to_non_raw_stops_playback() {
+    let mut st = PlaybackState::default();
+    run(&mut st, START, &start(2, 1, 48000));
+    let mut mode = 0u32.to_le_bytes().to_vec();
+    mode.extend(u16::from(OPUS).to_le_bytes());
+    assert_eq!(run(&mut st, MODE, &mode), [AudioEvent::AudioStop]);
+    assert!(run(&mut st, DATA, &data(&pcm(&[1]))).is_empty());
 }
 
 #[test]
@@ -124,9 +153,19 @@ fn non_raw_mode_ignores_audio() {
 
 #[test]
 fn unsupported_format_or_channels_ignored() {
-    for (ch, fmt) in [(2, 2), (0, 1), (255, 1)] {
+    for (ch, fmt, rate) in [
+        (2, 2, 48000),
+        (0, 1, 48000),
+        (255, 1, 48000),
+        (2, 1, 0),
+        (2, 1, 192_001),
+    ] {
         let mut st = PlaybackState::default();
-        assert!(run(&mut st, START, &start(ch, fmt, 48000)).is_empty());
+        let ev = run(&mut st, START, &start(ch, fmt, rate));
+        assert!(
+            matches!(ev.as_slice(), [AudioEvent::Dropped(_)]),
+            "{ch} {fmt} {rate}"
+        );
         assert!(run(&mut st, DATA, &data(&pcm(&[1, 2]))).is_empty());
     }
 }

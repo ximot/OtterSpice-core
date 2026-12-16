@@ -6,12 +6,11 @@
 
 use crate::proto::{SpiceError, consts::*};
 
-const MSG_DATA: u16 = 101;
-const MSG_STOP: u16 = 104;
 /// `SPICE_AUDIO_FMT_S16`.
 const FMT_S16: u16 = 1;
-/// Sanity cap on START's channel count (real guests send 1 or 2).
+/// Sanity caps on START (real guests send 1 or 2 channels at 8 to 48 kHz).
 const MAX_CHANNELS: u32 = 8;
+const MAX_RATE: u32 = 192_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioEvent {
@@ -22,6 +21,8 @@ pub enum AudioEvent {
     /// Interleaved samples exactly as received (a stray odd trailing byte is dropped).
     AudioData(Vec<i16>),
     AudioStop,
+    /// A malformed message or unsupported parameters; the channel carries on.
+    Dropped(&'static str),
 }
 
 #[derive(Debug)]
@@ -41,49 +42,59 @@ impl Default for PlaybackState {
     }
 }
 
-fn short(what: &'static str) -> SpiceError {
-    SpiceError::Malformed(what)
-}
-
 /// Playback channel messages (type >= 101); base messages go through `common::handle`.
-pub fn handle_playback(
-    msg: (u16, &[u8]),
-    st: &mut PlaybackState,
-) -> Result<Vec<AudioEvent>, SpiceError> {
+/// Bad guest payloads never fail the session: they come back as [`AudioEvent::Dropped`].
+pub fn handle_playback(msg: (u16, &[u8]), st: &mut PlaybackState) -> Vec<AudioEvent> {
     let (ty, b) = msg;
     let mut ev = Vec::new();
     match ty {
         SPICE_MSG_PLAYBACK_MODE => {
             // time u32, mode u16
-            let mode = b.get(4..6).ok_or(short("short PLAYBACK_MODE"))?;
+            let Some(mode) = b.get(4..6) else {
+                return vec![AudioEvent::Dropped("short PLAYBACK_MODE")];
+            };
             st.raw = mode[0] == SPICE_AUDIO_DATA_MODE_RAW && mode[1] == 0;
+            if !st.raw && std::mem::take(&mut st.playing) {
+                ev.push(AudioEvent::AudioStop);
+            }
         }
         SPICE_MSG_PLAYBACK_START => {
             // channels u32, format u16, frequency u32, time u32
-            let h = b.get(..14).ok_or(short("short PLAYBACK_START"))?;
+            let Some(h) = b.get(..14) else {
+                st.playing = false;
+                return vec![AudioEvent::Dropped("short PLAYBACK_START")];
+            };
             let channels = u32::from_le_bytes(h[..4].try_into().unwrap());
             let format = u16::from_le_bytes(h[4..6].try_into().unwrap());
             let rate = u32::from_le_bytes(h[6..10].try_into().unwrap());
-            st.playing = st.raw && format == FMT_S16 && (1..=MAX_CHANNELS).contains(&channels);
-            if st.playing {
+            st.playing = false;
+            if !st.raw {
+                // non-RAW mode: audio is ignored
+            } else if format != FMT_S16
+                || !(1..=MAX_CHANNELS).contains(&channels)
+                || !(1..=MAX_RATE).contains(&rate)
+            {
+                ev.push(AudioEvent::Dropped("unsupported PLAYBACK_START"));
+            } else {
+                st.playing = true;
                 ev.push(AudioEvent::AudioStart { rate, channels });
             }
         }
-        MSG_DATA => {
+        SPICE_MSG_PLAYBACK_DATA if st.playing => match b.get(4..) {
             // time u32, then samples
-            let pcm = b.get(4..).ok_or(short("short PLAYBACK_DATA"))?;
-            if st.playing {
-                ev.push(AudioEvent::AudioData(
-                    pcm.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&s| i16::from_le_bytes(s))
-                        .collect(),
-                ));
-            }
+            Some(pcm) => ev.push(AudioEvent::AudioData(
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&s| i16::from_le_bytes(s))
+                    .collect(),
+            )),
+            None => ev.push(AudioEvent::Dropped("short PLAYBACK_DATA")),
+        },
+        SPICE_MSG_PLAYBACK_STOP if std::mem::take(&mut st.playing) => {
+            ev.push(AudioEvent::AudioStop)
         }
-        MSG_STOP if std::mem::take(&mut st.playing) => ev.push(AudioEvent::AudioStop),
         _ => {}
     }
-    Ok(ev)
+    ev
 }

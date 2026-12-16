@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for m in common::handle((t, &b), &mut ack)? {
             write_msg(&mut ps, m.ty, &m.body).await?;
         }
-        for e in handle_playback((t, &b), &mut st)? {
+        for e in handle_playback((t, &b), &mut st) {
             match e {
                 AudioEvent::AudioStart {
                     rate: r,
@@ -72,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => (rate, channels) = (r, c),
                 AudioEvent::AudioData(d) => pcm.extend(d),
                 AudioEvent::AudioStop => {}
+                AudioEvent::Dropped(why) => eprintln!("dropped: {why}"),
             }
         }
     }
