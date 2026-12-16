@@ -29,6 +29,8 @@ pub const SPICE_LINK_ERR_PERMISSION_DENIED: u32 = 7;
 pub const SPICE_CHANNEL_MAIN: u8 = 1;
 /// `SPICE_CHANNEL_DISPLAY`.
 pub const SPICE_CHANNEL_DISPLAY: u8 = 2;
+/// `SPICE_CHANNEL_INPUTS`.
+pub const SPICE_CHANNEL_INPUTS: u8 = 3;
 /// `SPICE_CHANNEL_CURSOR`.
 pub const SPICE_CHANNEL_CURSOR: u8 = 4;
 /// `SPICE_CHANNEL_PLAYBACK`.
@@ -75,6 +77,21 @@ pub const SPICE_IMAGE_COMPRESSION_LZ: u8 = 6;
 pub const SPICE_MSG_PLAYBACK_MODE: u16 = 102;
 pub const SPICE_MSG_PLAYBACK_START: u16 = 103;
 pub const SPICE_AUDIO_DATA_MODE_RAW: u8 = 1;
+
+/// Inputs channel, server to client (`SPICE_MSG_INPUTS_*`).
+pub const SPICE_MSG_INPUTS_INIT: u16 = 101;
+pub const SPICE_MSG_INPUTS_KEY_MODIFIERS: u16 = 102;
+pub const SPICE_MSG_INPUTS_MOUSE_MOTION_ACK: u16 = 111;
+/// Inputs channel, client to server (`SPICE_MSGC_INPUTS_*`; KEY_SCANCODE 104 and MOUSE_MOTION
+/// 111 are not used: client mouse mode only, one key per message).
+pub const SPICE_MSGC_INPUTS_KEY_DOWN: u16 = 101;
+pub const SPICE_MSGC_INPUTS_KEY_UP: u16 = 102;
+pub const SPICE_MSGC_INPUTS_KEY_MODIFIERS: u16 = 103;
+pub const SPICE_MSGC_INPUTS_MOUSE_POSITION: u16 = 112;
+pub const SPICE_MSGC_INPUTS_MOUSE_PRESS: u16 = 113;
+pub const SPICE_MSGC_INPUTS_MOUSE_RELEASE: u16 = 114;
+/// `SPICE_INPUT_MOTION_ACK_BUNCH` (`spice/protocol.h`): the server acks every 4th motion message.
+pub const SPICE_INPUT_MOTION_ACK_BUNCH: u32 = 4;
 
 /// `SPICE_DISPLAY_CAP_*` bit indices.
 pub const SPICE_DISPLAY_CAP_SIZED_STREAM: u32 = 0;
