@@ -529,6 +529,8 @@ fn insert_surface(
     if others + w as u64 * h as u64 * 4 > MAX_SURFACE_BYTES {
         return Err(SpiceError::Malformed("surfaces exceed the memory budget"));
     }
+    // the old surface goes first, so both never sit in memory together
+    surfaces.remove(&id);
     let mut s = Surface::new(w, h, has_alpha)?;
     s.primary = primary;
     surfaces.insert(id, s);

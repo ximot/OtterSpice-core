@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, body::Bytes, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -16,6 +16,8 @@ use super::tofu::{Tls, classify, fingerprint};
 use crate::transport::SpiceStream;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest response body read from Incus.
+const MAX_BODY: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct IncusRemote {
@@ -144,7 +146,11 @@ async fn request(
             .map_err(io_err)?;
         let resp = sender.send_request(req).await.map_err(io_err)?;
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.map_err(io_err)?.to_bytes();
+        let bytes = Limited::new(resp.into_body(), MAX_BODY)
+            .collect()
+            .await
+            .map_err(io_err)?
+            .to_bytes();
         Ok::<_, IncusError>((status, bytes))
     };
     let (status, bytes) = timeout(TIMEOUT, send)

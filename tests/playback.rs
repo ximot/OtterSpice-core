@@ -158,6 +158,7 @@ fn unsupported_format_or_channels_ignored() {
         (0, 1, 48000),
         (255, 1, 48000),
         (2, 1, 0),
+        (2, 1, 7999),
         (2, 1, 192_001),
     ] {
         let mut st = PlaybackState::default();

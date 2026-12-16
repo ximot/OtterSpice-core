@@ -10,6 +10,7 @@ use crate::proto::consts::*;
 const FMT_S16: u16 = 1;
 /// Sanity caps on START (real guests send 1 or 2 channels at 8 to 48 kHz).
 const MAX_CHANNELS: u32 = 8;
+const MIN_RATE: u32 = 8000;
 const MAX_RATE: u32 = 192_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +73,7 @@ pub fn handle_playback(msg: (u16, &[u8]), st: &mut PlaybackState) -> Vec<AudioEv
                 // non-RAW mode: audio is ignored
             } else if format != FMT_S16
                 || !(1..=MAX_CHANNELS).contains(&channels)
-                || !(1..=MAX_RATE).contains(&rate)
+                || !(MIN_RATE..=MAX_RATE).contains(&rate)
             {
                 ev.push(AudioEvent::Dropped("unsupported PLAYBACK_START"));
             } else {
