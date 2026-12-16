@@ -10,6 +10,8 @@ target=aarch64-apple-darwin
 lib=target/$target/release/libotterspice_core.dylib
 out=build
 
+# no home paths (sources, cargo registry) in the shipped dylib
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
 cargo build --release --target "$target" --lib
 
 rm -rf "$out"
