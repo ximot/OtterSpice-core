@@ -1,5 +1,6 @@
+mod common;
+
 use std::{
-    net::{SocketAddr, TcpListener},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,21 +18,10 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use axum_server::tls_rustls::RustlsConfig;
+use common::{Cert, serve_tls};
 use otterspice_core::incus::{
     IncusError, IncusRemote, Vm, list_vms, open_console, probe_fingerprint,
 };
-use rustls::{
-    DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
-    client::danger::HandshakeSignatureValid,
-    crypto::{CryptoProvider, ring},
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
-    server::{
-        ServerConfig,
-        danger::{ClientCertVerified, ClientCertVerifier},
-    },
-};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FIXTURE: &str = include_str!("fixtures/incus_instances.json");
@@ -41,73 +31,14 @@ enum Console {
     Ok,
     Stopped,
     Busy,
+    /// Like `Ok`, but the server closes the control websocket right away.
+    Hangup,
 }
 
 struct App {
     console: Console,
     control_open: AtomicUsize,
     last_force: AtomicUsize,
-}
-
-struct Cert {
-    cert_pem: String,
-    key_pem: String,
-    der: Vec<u8>,
-}
-
-impl Cert {
-    fn new() -> Self {
-        let k = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        Self {
-            cert_pem: k.cert.pem(),
-            key_pem: k.signing_key.serialize_pem(),
-            der: k.cert.der().to_vec(),
-        }
-    }
-
-    fn fp(&self) -> String {
-        Sha256::digest(&self.der)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-}
-
-/// Requires a client certificate but accepts any (Incus trusts by fingerprint).
-#[derive(Debug)]
-struct AnyClient(Arc<CryptoProvider>);
-
-impl ClientCertVerifier for AnyClient {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-    fn verify_client_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: UnixTime,
-    ) -> Result<ClientCertVerified, Error> {
-        Ok(ClientCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        d: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        d: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }
 
 struct Server {
@@ -138,23 +69,6 @@ fn vm() -> Vm {
 }
 
 async fn start(console: Console) -> Server {
-    #[allow(deprecated)]
-    let provider = Arc::new(ring::default_provider());
-    let server_cert = Cert::new();
-    let tls = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_client_cert_verifier(Arc::new(AnyClient(provider)))
-        .with_single_cert(
-            vec![CertificateDer::from(server_cert.der.clone())],
-            PrivatePkcs8KeyDer::from(
-                rcgen::KeyPair::from_pem(&server_cert.key_pem)
-                    .unwrap()
-                    .serialize_der(),
-            )
-            .into(),
-        )
-        .unwrap();
     let app = Arc::new(App {
         console,
         control_open: AtomicUsize::new(0),
@@ -165,14 +79,9 @@ async fn start(console: Console) -> Server {
         .route("/1.0/instances/{name}/console", post(console_post))
         .route("/1.0/operations/{id}/websocket", get(op_ws))
         .with_state(app.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let server =
-        axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(Arc::new(tls))).unwrap();
-    tokio::spawn(async move { server.serve(router.into_make_service()).await.unwrap() });
+    let (url, server_cert) = serve_tls(router);
     Server {
-        url: format!("https://{addr}"),
+        url,
         server_cert,
         client_cert: Cert::new(),
         app,
@@ -200,7 +109,7 @@ async fn console_post(
             r#"{"type":"error","error":"This console is already connected. Force is required to take it over.","error_code":500}"#
                 .to_string(),
         ),
-        Console::Ok => (
+        Console::Ok | Console::Hangup => (
             StatusCode::ACCEPTED,
             r#"{"type":"async","status":"Operation created","status_code":100,"operation":"/1.0/operations/op1","metadata":{"id":"op1","class":"websocket","metadata":{"fds":{"0":"data","control":"ctl"}}}}"#
                 .to_string(),
@@ -218,6 +127,7 @@ async fn op_ws(
     let secret = q.unwrap();
     ws.on_upgrade(move |mut s: WebSocket| async move {
         match secret.as_str() {
+            "secret=ctl" if matches!(app.console, Console::Hangup) => {}
             "secret=ctl" => {
                 app.control_open.fetch_add(1, Ordering::SeqCst);
                 while s.recv().await.is_some() {}
@@ -311,6 +221,28 @@ async fn open_console_streams_and_keeps_control_open() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("control websocket not closed after dropping ConsoleOp");
+}
+
+#[tokio::test]
+async fn closed_resolves_when_server_drops_control() {
+    let s = start(Console::Ok).await;
+    let op = open_console(&s.remote(Some(s.server_cert.fp())), &vm(), false)
+        .await
+        .unwrap();
+    // control still open: closed() keeps waiting
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), op.closed())
+            .await
+            .is_err()
+    );
+
+    let s = start(Console::Hangup).await;
+    let op = open_console(&s.remote(Some(s.server_cert.fp())), &vm(), false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), op.closed())
+        .await
+        .expect("closed() did not resolve after the server closed the control websocket");
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ use hyper::{Method, body::Bytes, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
-use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
+use tokio::{net::TcpStream, sync::watch, task::JoinHandle, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
@@ -240,6 +240,8 @@ pub struct ConsoleOp {
     ws_url: Url,
     secret: String,
     control: JoinHandle<()>,
+    /// Never sent on: its sender goes away when the control task ends (or is aborted).
+    control_done: watch::Receiver<()>,
 }
 
 impl std::fmt::Debug for ConsoleOp {
@@ -262,6 +264,11 @@ impl ConsoleOp {
         let mut url = self.ws_url.clone();
         url.query_pairs_mut().append_pair("secret", &self.secret);
         Ok(SpiceStream::new(ws_connect(&self.tls, url).await?))
+    }
+
+    /// Resolves once the control websocket has closed: the server ended the console session.
+    pub async fn closed(&self) {
+        let _ = self.control_done.clone().changed().await;
     }
 }
 
@@ -312,12 +319,16 @@ pub async fn open_console(r: &IncusRemote, vm: &Vm, force: bool) -> Result<Conso
     ws_url.set_query(None);
     let mut control_ws = ws_connect(&tls, control_url).await?;
     // Keep reading so pings are answered; ends when the server closes or the op is dropped.
-    let control =
-        tokio::spawn(async move { while control_ws.next().await.is_some_and(|m| m.is_ok()) {} });
+    let (done_tx, control_done) = watch::channel(());
+    let control = tokio::spawn(async move {
+        let _done = done_tx;
+        while control_ws.next().await.is_some_and(|m| m.is_ok()) {}
+    });
     Ok(ConsoleOp {
         tls,
         ws_url,
         secret: data,
         control,
+        control_done,
     })
 }
