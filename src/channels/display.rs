@@ -56,6 +56,12 @@ const BRUSH_SOLID: u8 = 1;
 const RESOURCE_PIXMAP: u8 = 1;
 const SURFACE_FMT_32_ARGB: u32 = 96;
 const SURFACE_FLAG_PRIMARY: u32 = 1;
+/// Clip rectangles accepted per draw.
+const MAX_CLIP_RECTS: usize = 1024;
+/// Live surface ids, and bytes of pixels over all surfaces (the per-surface cap alone would
+/// let a server create unlimited 256 MiB surfaces).
+const MAX_SURFACES: usize = 1024;
+const MAX_SURFACE_BYTES: u64 = 512 << 20;
 
 /// DISPLAY_INIT (`SPICE_MSGC_DISPLAY_INIT`, 101): `SpiceMsgcDisplayInit`, packed:
 /// pixmap_cache_id u8, pixmap_cache_size i64 (pixels), glz_dictionary_id u8,
@@ -69,6 +75,30 @@ pub fn display_init() -> Outgoing {
         ty: SPICE_MSGC_DISPLAY_INIT,
         body,
     }
+}
+
+/// PREFERRED_COMPRESSION (`SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION`, 103): body is one
+/// `image_compression` byte. Asking for LZ keeps the server from choosing GLZ, QUIC or JPEG,
+/// which this client does not decode.
+pub fn preferred_compression_lz() -> Outgoing {
+    Outgoing {
+        ty: SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION,
+        body: vec![SPICE_IMAGE_COMPRESSION_LZ],
+    }
+}
+
+/// What the client sends right after linking the display channel: DISPLAY_INIT, then
+/// PREFERRED_COMPRESSION(LZ) when the server advertised `SPICE_DISPLAY_CAP_PREF_COMPRESSION`
+/// in its display channel caps (`LinkResult::server_channel_caps`), as spice-gtk does.
+pub fn display_start(server_caps: &[u32]) -> Vec<Outgoing> {
+    let mut out = vec![display_init()];
+    if server_caps
+        .first()
+        .is_some_and(|w| w & (1 << SPICE_DISPLAY_CAP_PREF_COMPRESSION) != 0)
+    {
+        out.push(preferred_compression_lz());
+    }
+    out
 }
 
 /// What was received but not drawn, for debugging a session that looks wrong.
@@ -229,7 +259,7 @@ fn base(c: &mut Cur) -> Result<Base, SpiceError> {
         1 => {
             let n = c.u32()? as usize;
             // the count is checked against the bytes present before anything is allocated
-            if n > (c.b.len() - c.p) / 16 {
+            if n > MAX_CLIP_RECTS || n > (c.b.len() - c.p) / 16 {
                 return Err(SpiceError::Malformed("clip rectangles beyond the message"));
             }
             Some((0..n).map(|_| c.rect()).collect::<Result<_, _>>()?)
@@ -475,13 +505,48 @@ fn copy_bits(
     Ok(())
 }
 
+/// Creates (or replaces) surface `id`, after checking the id count and the total pixel
+/// budget, both before anything is allocated.
+fn insert_surface(
+    surfaces: &mut HashMap<u32, Surface>,
+    id: u32,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    primary: bool,
+) -> Result<(), SpiceError> {
+    if !surfaces.contains_key(&id) && surfaces.len() >= MAX_SURFACES {
+        return Err(SpiceError::Malformed("too many surfaces"));
+    }
+    if w > MAX_SURFACE_DIMENSION || h > MAX_SURFACE_DIMENSION {
+        return Err(SpiceError::Malformed("surface too large"));
+    }
+    let others: u64 = surfaces
+        .iter()
+        .filter(|(k, _)| **k != id)
+        .map(|(_, s)| s.pixels.len() as u64)
+        .sum();
+    if others + w as u64 * h as u64 * 4 > MAX_SURFACE_BYTES {
+        return Err(SpiceError::Malformed("surfaces exceed the memory budget"));
+    }
+    let mut s = Surface::new(w, h, has_alpha)?;
+    s.primary = primary;
+    surfaces.insert(id, s);
+    Ok(())
+}
+
 fn surface_create(b: &[u8], surfaces: &mut HashMap<u32, Surface>) -> Result<(), SpiceError> {
     let mut c = Cur::at(b, 0)?;
     let (id, w, h, fmt, flags) = (c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?);
-    let mut s = Surface::new(w, h, fmt == SURFACE_FMT_32_ARGB)?;
-    s.primary = flags & SURFACE_FLAG_PRIMARY != 0;
-    surfaces.insert(id, s);
-    Ok(())
+    let has_alpha = fmt == SURFACE_FMT_32_ARGB;
+    insert_surface(
+        surfaces,
+        id,
+        w,
+        h,
+        has_alpha,
+        flags & SURFACE_FLAG_PRIMARY != 0,
+    )
 }
 
 fn inval_list(b: &[u8], caches: &mut ImageCaches) -> Result<(), SpiceError> {
@@ -512,9 +577,7 @@ pub fn handle_display(
             // pre-surface servers: x_res, y_res, bits describe the primary surface 0
             let mut c = Cur::at(b, 0)?;
             let (w, h, _bits) = (c.u32()?, c.u32()?, c.u32()?);
-            let mut s = Surface::new(w, h, false)?;
-            s.primary = true;
-            surfaces.insert(0, s);
+            insert_surface(surfaces, 0, w, h, false, true)?;
         }
         MSG_RESET => {
             surfaces.clear();

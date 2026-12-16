@@ -26,7 +26,17 @@ async fn accept_link(s: &mut UnixStream) -> (u32, u8) {
     s.read_exact(&mut mess).await.unwrap();
     let mut body = 0u32.to_le_bytes().to_vec();
     body.extend_from_slice(PUB_DER);
-    body.extend(u32s(&[1, 0, 178, 1 << SPICE_COMMON_CAP_MINI_HEADER]));
+    // the display channel advertises PREF_COMPRESSION, the others no channel caps
+    let display = mess[4] == SPICE_CHANNEL_DISPLAY;
+    body.extend(u32s(&[
+        1,
+        display as u32,
+        178,
+        1 << SPICE_COMMON_CAP_MINI_HEADER,
+    ]));
+    if display {
+        body.extend(u32s(&[1 << SPICE_DISPLAY_CAP_PREF_COMPRESSION]));
+    }
     let mut out = b"REDQ".to_vec();
     out.extend(u32s(&[2, 2, body.len() as u32]));
     out.extend(body);
@@ -67,6 +77,11 @@ async fn serve_display(s: &mut UnixStream) {
     let (ty, init) = read_msg(s).await.unwrap();
     assert_eq!(ty, SPICE_MSGC_DISPLAY_INIT);
     assert_eq!(init.len(), 14);
+    // the server advertised PREF_COMPRESSION, so LZ is requested right after INIT
+    assert_eq!(
+        read_msg(s).await.unwrap(),
+        (SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION, vec![6])
+    );
     let mut ping = 7u32.to_le_bytes().to_vec();
     ping.extend(99u64.to_le_bytes());
     write_msg(s, SPICE_MSG_PING, &ping).await.unwrap();

@@ -19,7 +19,7 @@ use tokio::{
 use crate::{
     channels::{
         common::{self, AckState},
-        display::display_init,
+        display::display_start,
         main::{MainState, handle_main},
     },
     proto::{SpiceError, consts::*, link, read_msg, write_msg},
@@ -95,12 +95,14 @@ fn channel_name(ty: u8, id: u8) -> Option<String> {
 
 /// Runs one channel until `deadline`, an error, or EOF. `main_state` is `Some` for the main
 /// channel, which also hands back the channel list so the caller can open the rest.
+#[allow(clippy::too_many_arguments)]
 async fn run_channel<S>(
     mut s: S,
     name: String,
     ty: u8,
     dir: PathBuf,
     deadline: Instant,
+    server_caps: Vec<u32>,
     mut main: Option<MainState>,
     mut channels_seen: Option<tokio::sync::mpsc::UnboundedSender<MainState>>,
 ) -> ChanOut
@@ -119,8 +121,9 @@ where
         std::fs::create_dir_all(&dir)?;
         let mut ack = AckState::default();
         if ty == SPICE_CHANNEL_DISPLAY {
-            let m = display_init();
-            write_msg(&mut s, m.ty, &m.body).await?;
+            for m in display_start(&server_caps) {
+                write_msg(&mut s, m.ty, &m.body).await?;
+            }
         }
         let mut n = 0u32;
         // Cancelling read_msg at the deadline may cut a message in half; the channel ends anyway.
@@ -179,7 +182,7 @@ where
     let main_caps =
         [(1 << SPICE_MAIN_CAP_NAME_AND_UUID) | (1 << SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS)];
     let mut ms = connect().await.map_err(fail("connect main"))?;
-    link(&mut ms, 0, SPICE_CHANNEL_MAIN, 0, &main_caps)
+    let main_link = link(&mut ms, 0, SPICE_CHANNEL_MAIN, 0, &main_caps)
         .await
         .map_err(|e: SpiceError| format!("link main: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -192,6 +195,7 @@ where
         SPICE_CHANNEL_MAIN,
         out_dir.join("main"),
         deadline,
+        main_link.server_channel_caps,
         Some(MainState::default()),
         Some(tx),
     ));
@@ -205,7 +209,7 @@ where
                 continue;
             };
             let mut s = connect().await.map_err(fail(&format!("connect {name}")))?;
-            link(&mut s, st.session_id, ty, id, caps_for(ty))
+            let lr = link(&mut s, st.session_id, ty, id, caps_for(ty))
                 .await
                 .map_err(|e| format!("link {name}: {e}"))?;
             tasks.spawn(run_channel(
@@ -214,6 +218,7 @@ where
                 ty,
                 out_dir.join(&name),
                 deadline,
+                lr.server_channel_caps,
                 None,
                 None,
             ));

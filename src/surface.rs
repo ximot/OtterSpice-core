@@ -117,40 +117,24 @@ impl Surface {
         });
     }
 
-    /// The parts of `bx` to draw: inside the surface, and inside one of the clip rectangles
-    /// when there is a clip (an empty clip list clips everything).
-    fn regions(&self, bx: Area, clip: Option<&[Area]>) -> Vec<Area> {
-        let all = Area {
-            left: 0,
-            top: 0,
-            right: self.width as i64,
-            bottom: self.height as i64,
-        };
-        let Some(bx) = bx.intersect(&all) else {
-            return vec![];
-        };
-        match clip {
-            None => vec![bx],
-            Some(rs) => rs.iter().filter_map(|c| bx.intersect(c)).collect(),
-        }
-    }
-
     pub(crate) fn fill(&mut self, bx: Area, clip: Option<&[Area]>, bgra: [u8; 4]) {
         let color = if self.has_alpha {
             bgra
         } else {
             [bgra[0], bgra[1], bgra[2], 0xff]
         };
-        for a in self.regions(bx, clip) {
-            for y in a.top..a.bottom {
-                let at = (y as usize * self.width as usize + a.left as usize) * 4;
-                for px in self.pixels[at..at + a.width() as usize * 4]
-                    .as_chunks_mut::<4>()
-                    .0
-                {
-                    px.copy_from_slice(&color);
-                }
+        let (w, h) = (self.width as usize, self.height);
+        let pixels = &mut self.pixels;
+        let drawn = visit_spans(w as i64, h as i64, bx, clip, |y, x0, x1| {
+            let at = (y as usize * w + x0 as usize) * 4;
+            for px in pixels[at..at + (x1 - x0) as usize * 4]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                px.copy_from_slice(&color);
             }
+        });
+        if let Some(a) = drawn {
             self.mark_dirty(&a);
         }
     }
@@ -163,29 +147,31 @@ impl Surface {
             return;
         }
         let same_size = (bw, bh) == (sw, sh);
-        for a in self.regions(bx, clip) {
-            for y in a.top..a.bottom {
-                let sy = area.top + (y - bx.top) * sh / bh;
-                let src_row = sy as usize * src.width as usize * 4;
-                let at = (y as usize * self.width as usize + a.left as usize) * 4;
-                let dst = &mut self.pixels[at..at + a.width() as usize * 4];
-                if same_size {
-                    let from = src_row + (area.left + a.left - bx.left) as usize * 4;
-                    dst.copy_from_slice(&src.pixels[from..from + dst.len()]);
-                } else {
-                    for (i, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let sx = area.left + (a.left - bx.left + i as i64) * sw / bw;
-                        let from = src_row + sx as usize * 4;
-                        px.copy_from_slice(&src.pixels[from..from + 4]);
-                    }
-                }
-                if !self.has_alpha {
-                    dst.as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .for_each(|px| px[3] = 0xff);
+        let (w, h, has_alpha) = (self.width as usize, self.height, self.has_alpha);
+        let pixels = &mut self.pixels;
+        let drawn = visit_spans(w as i64, h as i64, bx, clip, |y, x0, x1| {
+            let sy = area.top + (y - bx.top) * sh / bh;
+            let src_row = sy as usize * src.width as usize * 4;
+            let at = (y as usize * w + x0 as usize) * 4;
+            let dst = &mut pixels[at..at + (x1 - x0) as usize * 4];
+            if same_size {
+                let from = src_row + (area.left + x0 - bx.left) as usize * 4;
+                dst.copy_from_slice(&src.pixels[from..from + dst.len()]);
+            } else {
+                for (i, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let sx = area.left + (x0 - bx.left + i as i64) * sw / bw;
+                    let from = src_row + sx as usize * 4;
+                    px.copy_from_slice(&src.pixels[from..from + 4]);
                 }
             }
+            if !has_alpha {
+                dst.as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|px| px[3] = 0xff);
+            }
+        });
+        if let Some(a) = drawn {
             self.mark_dirty(&a);
         }
     }
@@ -213,4 +199,52 @@ impl Surface {
             pixels,
         })
     }
+}
+
+/// Calls `f(y, x0, x1)` for each maximal run of pixels that lie in `bx`, inside the `w` x `h`
+/// surface and inside the clip (an empty clip list clips everything). Every pixel is visited
+/// at most once however much the clip rectangles overlap, so the work is bounded by the box
+/// area plus rows x rectangles. Returns the bounding box of what was visited.
+fn visit_spans(
+    w: i64,
+    h: i64,
+    bx: Area,
+    clip: Option<&[Area]>,
+    mut f: impl FnMut(i64, i64, i64),
+) -> Option<Area> {
+    let all = Area {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let bx = bx.intersect(&all)?;
+    let mut rects: Vec<Area> = match clip {
+        None => vec![bx],
+        Some(rs) => rs.iter().filter_map(|c| bx.intersect(c)).collect(),
+    };
+    let bbox = rects.iter().copied().reduce(|a, b| Area {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    })?;
+    rects.sort_by_key(|r| r.left);
+    for y in bbox.top..bbox.bottom {
+        let mut run: Option<(i64, i64)> = None;
+        for r in rects.iter().filter(|r| r.top <= y && y < r.bottom) {
+            run = match run {
+                Some((a, b)) if r.left <= b => Some((a, b.max(r.right))),
+                Some((a, b)) => {
+                    f(y, a, b);
+                    Some((r.left, r.right))
+                }
+                None => Some((r.left, r.right)),
+            };
+        }
+        if let Some((a, b)) = run {
+            f(y, a, b);
+        }
+    }
+    Some(bbox)
 }

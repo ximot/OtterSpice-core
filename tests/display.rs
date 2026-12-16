@@ -3,7 +3,9 @@
 use std::{collections::HashMap, io::Read, path::Path};
 
 use otterspice_core::{
-    channels::display::{ImageCaches, display_init, handle_display},
+    channels::display::{
+        ImageCaches, display_init, display_start, handle_display, preferred_compression_lz,
+    },
     codecs::lz::decode_lz,
     proto::consts::*,
     surface::{Rect, Surface},
@@ -830,5 +832,132 @@ fn replay_trimmed_recording_has_no_errors() {
         d.caches.stats.skipped_images.is_empty(),
         "{:?}",
         d.caches.stats
+    );
+}
+
+#[test]
+fn preferred_compression_is_byte_exact() {
+    // SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION = 103 (enums.h: INIT 101, STREAM_REPORT 102,
+    // PREFERRED_COMPRESSION 103); body = image_compression enum8, LZ = 6
+    // (INVALID 0, OFF 1, AUTO_GLZ 2, AUTO_LZ 3, QUIC 4, GLZ 5, LZ 6).
+    let m = preferred_compression_lz();
+    assert_eq!((m.ty, m.body), (103, vec![6]));
+}
+
+#[test]
+fn display_start_sends_compression_only_when_the_server_advertises_it() {
+    let pref = 1u32 << SPICE_DISPLAY_CAP_PREF_COMPRESSION;
+    assert_eq!(SPICE_DISPLAY_CAP_PREF_COMPRESSION, 6);
+    let types = |caps: &[u32]| display_start(caps).iter().map(|m| m.ty).collect::<Vec<_>>();
+    assert_eq!(types(&[pref]), [101, 103]);
+    assert_eq!(types(&[!pref]), [101]);
+    assert_eq!(types(&[]), [101]);
+    assert_eq!(types(&[0, pref]), [101], "bit 6 of the first word only");
+    assert_eq!(display_start(&[pref])[0], display_init());
+}
+
+#[test]
+fn surface_budget_and_id_count_are_limited() {
+    let mut d = Dpy::new();
+    // ARGB surfaces are not touched on creation, so 8192x8192 (256 MiB) twice is cheap
+    let argb = |id| u32s(&[id, 8192, 8192, 96, 0]);
+    assert!(d.try_send(MSG_SURFACE_CREATE, &argb(1)));
+    assert!(d.try_send(MSG_SURFACE_CREATE, &argb(2)));
+    assert!(
+        !d.try_send(MSG_SURFACE_CREATE, &argb(3)),
+        "over the total budget"
+    );
+    assert!(!d.surfaces.contains_key(&3));
+    // replacing a surface frees its share first
+    assert!(d.try_send(MSG_SURFACE_CREATE, &argb(1)));
+    d.send(MSG_SURFACE_DESTROY, &u32s(&[1]));
+    assert!(d.try_send(MSG_SURFACE_CREATE, &argb(3)));
+    // MODE goes through the same budget
+    assert!(!d.try_send(MSG_MODE, &u32s(&[8192, 8192, 32])));
+    d.send(MSG_RESET, &[]);
+    // at most 1024 live surface ids
+    for id in 0..1024 {
+        assert!(d.try_send(MSG_SURFACE_CREATE, &u32s(&[id, 1, 1, 32, 0])));
+    }
+    assert!(!d.try_send(MSG_SURFACE_CREATE, &u32s(&[5000, 1, 1, 32, 0])));
+    assert!(
+        d.try_send(MSG_SURFACE_CREATE, &u32s(&[7, 2, 2, 32, 0])),
+        "replacing is fine"
+    );
+    assert_eq!(d.surfaces.len(), 1024);
+}
+
+fn fill_with_clip(bx: [i32; 4], clip: &[[i32; 4]], color: u32) -> Vec<u8> {
+    let mut fill = base(0, bx, Some(clip));
+    fill.push(1);
+    fill.extend(color.to_le_bytes());
+    fill.extend(OP_PUT.to_le_bytes());
+    fill.push(0);
+    fill.extend([0u8; 12]);
+    fill
+}
+
+#[test]
+fn clip_rects_are_capped_and_overlaps_cost_nothing_extra() {
+    let mut d = Dpy::new();
+    d.create(0, 2048, 2048);
+    // 1024 rects (the cap), all overlapping the whole box: each pixel is still written once
+    let all = [[0, 0, 2048, 2048]; 1024];
+    let t = std::time::Instant::now();
+    d.send(
+        MSG_DRAW_FILL,
+        &fill_with_clip([0, 0, 2048, 2048], &all, 0x00aa_bbcc),
+    );
+    assert!(
+        t.elapsed().as_secs() < 5,
+        "overlapping clip rects must not multiply the work"
+    );
+    assert_eq!(d.px(0, 0, 0), [0xcc, 0xbb, 0xaa, 0xff]);
+    assert_eq!(d.px(0, 2047, 2047), [0xcc, 0xbb, 0xaa, 0xff]);
+    assert_eq!(
+        d.surfaces.get_mut(&0).unwrap().take_dirty(),
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 2048,
+            height: 2048
+        })
+    );
+    // 1025 rects: refused
+    let too_many = [[0, 0, 1, 1]; 1025];
+    assert!(!d.try_send(MSG_DRAW_FILL, &fill_with_clip([0, 0, 2, 2], &too_many, 0)));
+    // partially overlapping and disjoint rects: union is drawn exactly
+    let mut d = Dpy::new();
+    d.create(0, 8, 4);
+    let rs = [[0, 0, 2, 4], [1, 2, 3, 6], [0, 6, 4, 8], [3, 3, 4, 5]];
+    d.send(
+        MSG_DRAW_FILL,
+        &fill_with_clip([0, 0, 4, 8], &rs, 0x0000_00ff),
+    );
+    let mut want = [[false; 8]; 4];
+    for r in rs {
+        for (y, row) in want.iter_mut().enumerate() {
+            for (x, v) in row.iter_mut().enumerate() {
+                *v |= (r[0]..r[2]).contains(&(y as i32)) && (r[1]..r[3]).contains(&(x as i32));
+            }
+        }
+    }
+    for y in 0..4 {
+        for x in 0..8 {
+            assert_eq!(
+                d.px(0, x, y)[0] == 0xff,
+                want[y as usize][x as usize],
+                "({x},{y})"
+            );
+        }
+    }
+    assert_eq!(
+        d.surfaces.get_mut(&0).unwrap().take_dirty(),
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 4
+        })
     );
 }
