@@ -75,13 +75,14 @@ pub struct Agent {
     pending_out: VecDeque<Vec<u8>>,
     /// Chunks flushed so far on this connection (with `pending_out.len()`: queue positions).
     sent: u64,
-    /// Queue position of our last ANNOUNCE / NONE reply to the guest; one waiting is enough.
+    /// Queue position of our last ANNOUNCE / NONE / text reply to the guest; one waiting is enough.
     announce_reply_at: Option<u64>,
     none_reply_at: Option<u64>,
+    text_reply_at: Option<u64>,
     /// Guest message being reassembled (header included).
     rx: Vec<u8>,
     /// Bytes of an oversized guest message still to be discarded.
-    skip: usize,
+    skip: u64,
     /// The guest's framing is broken (bad protocol): ignore its data until it reconnects.
     desync: bool,
     /// The guest announced its capabilities.
@@ -215,12 +216,23 @@ impl Agent {
         }
     }
 
+    /// Whether a message with a payload of `len` bytes fits in the queue (checked before any
+    /// buffer for it is built).
+    fn fits(&self, len: usize) -> bool {
+        let chunks = (HEADER + len).div_ceil(VD_AGENT_MAX_DATA_SIZE);
+        self.pending_out.len() + chunks <= MAX_PENDING_CHUNKS
+    }
+
+    /// A reply queued at position `at` is still waiting to be sent.
+    fn waiting(&self, at: Option<u64>) -> bool {
+        at.is_some_and(|i| i >= self.sent)
+    }
+
     /// Wraps `payload` in a `VDAgentMessage` and queues it in chunks of
     /// `VD_AGENT_MAX_DATA_SIZE` (the first one carries the header, as spice-gtk does), unless
     /// that would exceed `MAX_PENDING_CHUNKS`. Callers keep `payload` within `MAX_MESSAGE_SIZE`.
     fn queue(&mut self, ty: u32, payload: &[u8]) -> Result<(), AgentError> {
-        let chunks = (HEADER + payload.len()).div_ceil(VD_AGENT_MAX_DATA_SIZE);
-        if self.pending_out.len() + chunks > MAX_PENDING_CHUNKS {
+        if !self.fits(payload.len()) {
             return Err(AgentError::QueueFull);
         }
         let mut m = Vec::with_capacity(HEADER + payload.len());
@@ -243,7 +255,8 @@ impl Agent {
     /// (`slot` remembers where the last one was queued). Dropped when the queue is full.
     fn queue_reply(&mut self, ty: u32, payload: &[u8], slot: fn(&mut Agent) -> &mut Option<u64>) {
         let at = self.sent + self.pending_out.len() as u64;
-        if slot(self).is_some_and(|i| i >= self.sent) {
+        let last = *slot(self);
+        if self.waiting(last) {
             return;
         }
         if self.queue(ty, payload).is_ok() {
@@ -311,8 +324,8 @@ impl Agent {
         if self.desync {
             return;
         }
-        let n = self.skip.min(chunk.len());
-        self.skip -= n;
+        let n = self.skip.min(chunk.len() as u64) as usize;
+        self.skip -= n as u64;
         chunk = &chunk[n..];
         if chunk.is_empty() {
             return;
@@ -329,19 +342,26 @@ impl Agent {
                 pos = rx.len();
                 break;
             }
-            let (ty, size) = (word(4), word(16) as usize);
-            let (total, have) = (HEADER + size, rx.len() - pos);
-            if size > MAX_MESSAGE_SIZE {
-                // refused before anything is allocated for it; its body is thrown away as it comes
+            let (ty, size) = (word(4), word(16));
+            let have = rx.len() - pos;
+            if size as usize > MAX_MESSAGE_SIZE {
+                // refused before anything is allocated for it; its body is thrown away as it
+                // comes (u64: HEADER + size could overflow usize on 32-bit targets)
                 self.dropped("oversized agent message");
-                if have < total {
-                    self.skip = total - have;
+                let total = HEADER as u64 + u64::from(size);
+                if (have as u64) < total {
+                    self.skip = total - have as u64;
                     pos = rx.len();
                     break;
                 }
-            } else if have < total {
+                pos += total as usize;
+                continue;
+            }
+            let total = HEADER + size as usize;
+            if have < total {
                 break;
-            } else if let Err(e) = self.handle(ty, &rx[pos + HEADER..pos + total]) {
+            }
+            if let Err(e) = self.handle(ty, &rx[pos + HEADER..pos + total]) {
                 self.dropped(match e {
                     SpiceError::Malformed(why) => why,
                     _ => "bad agent message",
@@ -409,14 +429,25 @@ impl Agent {
             }
             VD_AGENT_CLIPBOARD_REQUEST if clipboard => {
                 let want = le32(p, 0)?;
-                match self.our_text.clone() {
-                    Some(text) if want == VD_AGENT_CLIPBOARD_UTF8_TEXT => {
-                        // dropped when the queue is full
-                        let _ = self.queue_clipboard(
-                            VD_AGENT_CLIPBOARD,
-                            &VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes(),
-                            text.as_bytes(),
-                        );
+                match self.our_text.as_ref().map(String::len) {
+                    Some(len) if want == VD_AGENT_CLIPBOARD_UTF8_TEXT => {
+                        // Checked before anything is copied: a REQUEST flood must not cost a
+                        // copy of the text each. One waiting text reply is enough; dropped
+                        // when the queue is full.
+                        let payload_len = self.clipboard_prefix().len() + 4 + len;
+                        if !self.waiting(self.text_reply_at) && self.fits(payload_len) {
+                            let at = self.sent + self.pending_out.len() as u64;
+                            let text = self.our_text.take().unwrap_or_default();
+                            let res = self.queue_clipboard(
+                                VD_AGENT_CLIPBOARD,
+                                &VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes(),
+                                text.as_bytes(),
+                            );
+                            self.our_text = Some(text);
+                            if res.is_ok() {
+                                self.text_reply_at = Some(at);
+                            }
+                        }
                     }
                     // nothing to give: answer with type NONE, as spice-gtk does, instead of
                     // leaving the guest waiting

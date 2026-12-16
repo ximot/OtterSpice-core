@@ -397,7 +397,7 @@ fn guest_floods_cannot_grow_the_queue() {
     feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
     assert_eq!(st.agent.tokens(), 97, "answered, not suppressed");
 
-    // text replies are capped by the number of queued chunks
+    // text replies: one waits at a time (102 400 bytes + header and fields = 51 chunks, + GRAB)
     let mut st = setup(ALL, 1);
     st.agent.set_clipboard_text("ż".repeat(51_200)).unwrap();
     for _ in 0..1000 {
@@ -408,8 +408,7 @@ fn guest_floods_cannot_grow_the_queue() {
         &mut st,
     )
     .unwrap();
-    assert!(out.len() <= MAX_PENDING_CHUNKS, "{} chunks", out.len());
-    assert!(out.len() > MAX_PENDING_CHUNKS - 51);
+    assert_eq!(out.len(), 1 + 51);
     // our own calls say so instead of growing the queue
     let mut st = setup(ALL, 1);
     let mut full = false;
@@ -417,6 +416,45 @@ fn guest_floods_cannot_grow_the_queue() {
         full |= st.agent.set_monitor_size(800, 600) == Err(AgentError::QueueFull);
     }
     assert!(full);
+}
+
+#[test]
+fn request_flood_does_not_copy_a_huge_text_each_time() {
+    // 16 MiB of text, no tokens: the GRAB and at most ONE reply wait in the queue
+    let text = "a".repeat((16 << 20) - 8);
+    let mut st = setup(ALL, 1);
+    st.agent.set_clipboard_text(text.clone()).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..10_000 {
+        feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
+    }
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    let out = handle_main(
+        (SPICE_MSG_MAIN_AGENT_TOKEN, &u32::MAX.to_le_bytes()),
+        &mut st,
+    )
+    .unwrap();
+    // GRAB (1 chunk) + header 20 + selection 4 + type 4 + text, in chunks
+    assert_eq!(out.len(), 1 + (20 + 8 + text.len()).div_ceil(2048));
+    // once it is sent the next REQUEST is answered again
+    let out = feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
+    assert_eq!(out.len(), (20 + 8 + text.len()).div_ceil(2048));
+}
+
+#[test]
+fn header_split_across_chunks_right_after_a_skip() {
+    let valid = msg(7, &u32s(&[0, 1]));
+    let mut st = setup(ALL, 100);
+    feed(&mut st, &u32s(&[1, 4, 0, 0, (16 << 20) + 1])).unwrap();
+    st.agent.take_events();
+    feed(&mut st, &vec![0; 16 << 20]).unwrap();
+    // last body byte + the first 9 bytes of the next header, then the rest
+    let mut c = vec![0];
+    c.extend(&valid[..9]);
+    feed(&mut st, &c).unwrap();
+    assert!(st.agent.take_events().is_empty());
+    feed(&mut st, &valid[9..]).unwrap();
+    assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
 }
 
 #[test]
