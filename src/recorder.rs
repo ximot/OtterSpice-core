@@ -18,6 +18,7 @@ use tokio::{
 
 use crate::{
     channels::{
+        MAIN_CAPS, caps_for,
         common::{self, AckState},
         display::display_start,
         main::{MainState, handle_main},
@@ -63,19 +64,6 @@ pub fn draw_copy_image_type(b: &[u8]) -> Option<u8> {
         p = (at(21)? as usize).checked_mul(16)?.checked_add(p + 4)?;
     }
     b.get((at(p)? as usize).checked_add(8)?).copied()
-}
-
-/// Display caps the client plans to advertise (Task 4); other channels advertise none, in
-/// particular no `SPICE_PLAYBACK_CAP_OPUS`, so playback stays RAW.
-fn caps_for(ty: u8) -> &'static [u32] {
-    const DISPLAY: [u32; 1] = [(1 << SPICE_DISPLAY_CAP_SIZED_STREAM)
-        | (1 << SPICE_DISPLAY_CAP_MONITORS_CONFIG)
-        | (1 << SPICE_DISPLAY_CAP_PREF_COMPRESSION)];
-    if ty == SPICE_CHANNEL_DISPLAY {
-        &DISPLAY
-    } else {
-        &[]
-    }
 }
 
 fn channel_name(ty: u8, id: u8) -> Option<String> {
@@ -178,11 +166,8 @@ where
     Fut: Future<Output = Result<S, E>>,
     E: Display,
 {
-    // Main: named caps the server needs to send tokens and name/uuid like a real client.
-    let main_caps =
-        [(1 << SPICE_MAIN_CAP_NAME_AND_UUID) | (1 << SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS)];
     let mut ms = connect().await.map_err(fail("connect main"))?;
-    let main_link = link(&mut ms, 0, SPICE_CHANNEL_MAIN, 0, &main_caps)
+    let main_link = link(&mut ms, 0, SPICE_CHANNEL_MAIN, 0, &MAIN_CAPS)
         .await
         .map_err(|e: SpiceError| format!("link main: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(secs);

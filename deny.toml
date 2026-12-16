@@ -8,4 +8,5 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "LGPL-2.1-or-later", # our own crate
+    "MPL-2.0", # UniFFI (file-level copyleft, compatible with LGPL core and closed app)
 ]

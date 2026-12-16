@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "LGPL-2.1-or-later"
 
+[lib]
+# lib: tests and examples; cdylib: the Swift app (scripts/build-xcframework.sh)
+crate-type = ["lib", "cdylib"]
+
 [dependencies]
 futures-util = "0.3.34"
 http-body-util = "0.1.5"
@@ -19,6 +23,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", features = ["connect", "handshake", "rustls-tls-native-roots"], default-features = false }
+uniffi = "=0.33.0"
 url = "2.5.9"
 
 [dev-dependencies]

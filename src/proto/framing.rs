@@ -9,7 +9,7 @@ const MAX_MSG: u32 = 64 << 20;
 
 pub async fn read_msg<S>(s: &mut S) -> Result<(u16, Vec<u8>), SpiceError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
 {
     let mut h = [0u8; 6];
     s.read_exact(&mut h).await?;
@@ -25,7 +25,7 @@ where
 
 pub async fn write_msg<S>(s: &mut S, ty: u16, body: &[u8]) -> Result<(), SpiceError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
 {
     let size = u32::try_from(body.len())
         .ok()

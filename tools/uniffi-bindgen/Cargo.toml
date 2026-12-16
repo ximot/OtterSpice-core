@@ -1,0 +1,19 @@
+# Build-time tool only (never linked into the library): a crate of its own, outside the
+# library's dependency graph, because uniffi's bindgen side pulls in target-lexicon
+# (Apache-2.0 WITH LLVM-exception).
+[package]
+name = "uniffi-bindgen"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "main.rs"
+
+[dependencies]
+# Must stay on the library's uniffi version.
+uniffi = { version = "=0.33.0", features = ["cli"] }
+
+[workspace]
