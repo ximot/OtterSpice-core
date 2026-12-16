@@ -1,7 +1,10 @@
 //! Main channel: session setup, mouse mode and the guest agent handshake.
 
 use super::common::{Outgoing, le32};
-use crate::proto::{SpiceError, consts::*};
+use crate::{
+    agent::Agent,
+    proto::{SpiceError, consts::*},
+};
 
 /// What the client tells the server it can buffer from the agent: spice-gtk sends `~0`
 /// (no limit) and so do we, which means agent data needs no AGENT_TOKEN replies.
@@ -13,40 +16,21 @@ pub struct MainState {
     /// `(channel_type, channel_id)` from CHANNELS_LIST.
     pub channels: Vec<(u8, u8)>,
     pub mouse_mode: u32,
-    pub agent_connected: bool,
-    /// Tokens the server granted for client-to-agent data.
-    pub agent_tokens: u32,
+    /// The guest agent: connection, tokens, clipboard and monitors config.
+    pub agent: Agent,
 }
 
 fn out(ty: u16, body: Vec<u8>) -> Outgoing {
     Outgoing { ty, body }
 }
 
-/// AGENT_START, then our ANNOUNCE_CAPABILITIES (`request = 1`: the agent answers with its own).
-/// Wire layout: `VDAgentMessage { protocol, type, opaque u64, size }` followed by
-/// `VDAgentAnnounceCapabilities { request, caps[] }`. It spends one token, well within the grant.
-fn agent_start() -> Vec<Outgoing> {
-    let caps = [
-        VD_AGENT_CAP_MONITORS_CONFIG,
-        VD_AGENT_CAP_CLIPBOARD_BY_DEMAND,
-        VD_AGENT_CAP_CLIPBOARD_SELECTION,
-    ]
-    .iter()
-    .fold(0u32, |m, c| m | 1 << c);
-    let mut body = Vec::new();
-    body.extend(VD_AGENT_PROTOCOL.to_le_bytes());
-    body.extend(VD_AGENT_ANNOUNCE_CAPABILITIES.to_le_bytes());
-    body.extend(0u64.to_le_bytes());
-    body.extend(8u32.to_le_bytes());
-    body.extend(1u32.to_le_bytes());
-    body.extend(caps.to_le_bytes());
-    vec![
-        out(
-            SPICE_MSGC_MAIN_AGENT_START,
-            CLIENT_AGENT_TOKENS.to_le_bytes().to_vec(),
-        ),
-        out(SPICE_MSGC_MAIN_AGENT_DATA, body),
-    ]
+/// AGENT_START. The announce that follows goes through `Agent`'s queue, which holds it back
+/// until the server has granted a token.
+fn agent_start() -> Outgoing {
+    out(
+        SPICE_MSGC_MAIN_AGENT_START,
+        CLIENT_AGENT_TOKENS.to_le_bytes().to_vec(),
+    )
 }
 
 /// Main-channel specific messages (type >= 101); base messages go through `common::handle`.
@@ -60,8 +44,7 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
             st.session_id = le32(b, 0)?;
             let supported = le32(b, 8)?;
             st.mouse_mode = le32(b, 12)?;
-            st.agent_connected = le32(b, 16)? != 0;
-            st.agent_tokens = le32(b, 20)?;
+            let (connected, tokens) = (le32(b, 16)? != 0, le32(b, 20)?);
             res.push(out(SPICE_MSGC_MAIN_ATTACH_CHANNELS, vec![]));
             if supported & u32::from(SPICE_MOUSE_MODE_CLIENT) != 0 {
                 res.push(out(
@@ -69,8 +52,9 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
                     SPICE_MOUSE_MODE_CLIENT.to_le_bytes().to_vec(),
                 ));
             }
-            if st.agent_connected {
-                res.extend(agent_start());
+            st.agent.on_init(connected, tokens);
+            if connected {
+                res.push(agent_start());
             }
         }
         SPICE_MSG_MAIN_CHANNELS_LIST => {
@@ -94,17 +78,19 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
             st.mouse_mode = u32::from(u16::from_le_bytes([cur[0], cur[1]]));
         }
         SPICE_MSG_MAIN_AGENT_CONNECTED => {
-            st.agent_connected = true;
-            res.extend(agent_start());
+            st.agent.on_connected(None);
+            res.push(agent_start());
         }
         SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS => {
-            st.agent_connected = true;
-            st.agent_tokens = le32(b, 0)?;
-            res.extend(agent_start());
+            st.agent.on_connected(Some(le32(b, 0)?));
+            res.push(agent_start());
         }
-        SPICE_MSG_MAIN_AGENT_DISCONNECTED => st.agent_connected = false,
-        SPICE_MSG_MAIN_AGENT_TOKEN => st.agent_tokens = st.agent_tokens.saturating_add(le32(b, 0)?),
+        SPICE_MSG_MAIN_AGENT_DISCONNECTED => st.agent.on_disconnected(),
+        SPICE_MSG_MAIN_AGENT_TOKEN => st.agent.add_tokens(le32(b, 0)?),
+        SPICE_MSG_MAIN_AGENT_DATA => st.agent.on_data(b)?,
         _ => {}
     }
+    // Whatever the agent has queued (the announce, replies, a token just granted) goes out now.
+    res.extend(st.agent.flush());
     Ok(res)
 }

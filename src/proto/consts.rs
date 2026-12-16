@@ -98,10 +98,20 @@ pub const SPICE_DISPLAY_CAP_SIZED_STREAM: u32 = 0;
 pub const SPICE_DISPLAY_CAP_MONITORS_CONFIG: u32 = 1;
 pub const SPICE_DISPLAY_CAP_PREF_COMPRESSION: u32 = 6;
 
-/// Guest agent protocol (`spice/vd_agent.h`): `VD_AGENT_PROTOCOL`, the
-/// `VD_AGENT_ANNOUNCE_CAPABILITIES` message type and the `VD_AGENT_CAP_*` bit indices used.
+/// Guest agent protocol (`spice/vd_agent.h`): `VD_AGENT_PROTOCOL`, the chunk limit, the
+/// `VD_AGENT_*` message types, clipboard types and selections, and the `VD_AGENT_CAP_*` bit
+/// indices used.
 pub const VD_AGENT_PROTOCOL: u32 = 1;
+pub const VD_AGENT_MAX_DATA_SIZE: usize = 2048;
+pub const VD_AGENT_MONITORS_CONFIG: u32 = 2;
+pub const VD_AGENT_CLIPBOARD: u32 = 4;
 pub const VD_AGENT_ANNOUNCE_CAPABILITIES: u32 = 6;
+pub const VD_AGENT_CLIPBOARD_GRAB: u32 = 7;
+pub const VD_AGENT_CLIPBOARD_REQUEST: u32 = 8;
+pub const VD_AGENT_CLIPBOARD_RELEASE: u32 = 9;
+pub const VD_AGENT_CLIPBOARD_NONE: u32 = 0;
+pub const VD_AGENT_CLIPBOARD_UTF8_TEXT: u32 = 1;
+pub const VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD: u8 = 0;
 pub const VD_AGENT_CAP_MONITORS_CONFIG: u32 = 1;
 pub const VD_AGENT_CAP_CLIPBOARD_BY_DEMAND: u32 = 5;
 pub const VD_AGENT_CAP_CLIPBOARD_SELECTION: u32 = 6;

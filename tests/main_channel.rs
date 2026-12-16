@@ -44,11 +44,37 @@ fn main_init_requests_client_mouse_and_agent() {
         (
             st.session_id,
             st.mouse_mode,
-            st.agent_connected,
-            st.agent_tokens
+            st.agent.connected(),
+            st.agent.tokens()
         ),
-        (0xabcd, 1, true, 10)
+        // the announce spent one of the 10 tokens
+        (0xabcd, 1, true, 9)
     );
+}
+
+#[test]
+fn agent_data_waits_for_tokens() {
+    // no tokens granted: AGENT_START goes out, the announce waits for AGENT_TOKEN
+    let mut st = MainState::default();
+    let out = handle_main(
+        (SPICE_MSG_MAIN_INIT, &u32s(&[0xabcd, 1, 3, 1, 1, 0, 0, 0])),
+        &mut st,
+    )
+    .unwrap();
+    assert_eq!(
+        types(&out),
+        [
+            SPICE_MSGC_MAIN_ATTACH_CHANNELS,
+            SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST,
+            SPICE_MSGC_MAIN_AGENT_START
+        ]
+    );
+    let out = handle_main((SPICE_MSG_MAIN_AGENT_TOKEN, &1u32.to_le_bytes()), &mut st).unwrap();
+    assert_eq!(types(&out), [SPICE_MSGC_MAIN_AGENT_DATA]);
+    assert_eq!(out[0].body, u32s(&[1, 6, 0, 0, 8, 1, 0b0110_0010]));
+    // the token is spent
+    let out = handle_main((SPICE_MSG_MAIN_AGENT_TOKEN, &1u32.to_le_bytes()), &mut st).unwrap();
+    assert!(out.is_empty());
 }
 
 #[test]
@@ -62,7 +88,7 @@ fn main_init_without_agent_skips_agent_start() {
             SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST
         ]
     );
-    assert!(!st.agent_connected);
+    assert!(!st.agent.connected());
 }
 
 #[test]
@@ -88,11 +114,11 @@ fn main_tracks_channels_mouse_mode_and_agent() {
         types(&out),
         [SPICE_MSGC_MAIN_AGENT_START, SPICE_MSGC_MAIN_AGENT_DATA]
     );
-    assert_eq!((st.agent_connected, st.agent_tokens), (true, 7));
+    assert_eq!((st.agent.connected(), st.agent.tokens()), (true, 6));
     handle_main((SPICE_MSG_MAIN_AGENT_TOKEN, &3u32.to_le_bytes()), &mut st).unwrap();
-    assert_eq!(st.agent_tokens, 10);
+    assert_eq!(st.agent.tokens(), 9);
     handle_main((SPICE_MSG_MAIN_AGENT_DISCONNECTED, &[0; 4]), &mut st).unwrap();
-    assert!(!st.agent_connected);
+    assert!(!st.agent.connected());
 }
 
 #[test]
@@ -159,7 +185,7 @@ fn recorded_main_init_answers_attach_mouse_and_agent() {
     let init = fixture("main", SPICE_MSG_MAIN_INIT);
     let out = handle_main((SPICE_MSG_MAIN_INIT, &init), &mut st).unwrap();
     // the recorded guest runs spice-vdagent
-    assert!(st.agent_connected);
+    assert!(st.agent.connected());
     assert_ne!(st.session_id, 0);
     assert_eq!(
         types(&out),
