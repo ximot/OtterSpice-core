@@ -4,7 +4,7 @@
 //! Layouts from spice-common `spice.proto` (`PlaybackChannel`), type numbers from
 //! spice-protocol `enums.h`. VOLUME, MUTE, LATENCY and the rest are ignored.
 
-use crate::proto::{SpiceError, consts::*};
+use crate::proto::consts::*;
 
 /// `SPICE_AUDIO_FMT_S16`.
 const FMT_S16: u16 = 1;
