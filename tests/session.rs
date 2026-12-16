@@ -48,6 +48,10 @@ struct Script {
     garbage_display: bool,
     /// Closes the control websocket when notified.
     hangup: Arc<Notify>,
+    /// Answers the link of this channel type only when notified.
+    delay_link: Option<(u8, Arc<Notify>)>,
+    /// Display: replay only this many messages of the recording.
+    display_upto: Option<usize>,
 }
 
 #[derive(Default)]
@@ -103,6 +107,11 @@ async fn accept_link<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, fake: &Fake) 
     let mut mess = vec![0u8; u32::from_le_bytes(hdr[12..].try_into().unwrap()) as usize];
     s.read_exact(&mut mess).await.ok()?;
     let ty = mess[4];
+    if let Some((t, n)) = &fake.script.delay_link
+        && *t == ty
+    {
+        n.notified().await;
+    }
     if fake.script.refuse.contains(&ty) {
         let mut out = b"REDQ".to_vec();
         out.extend(u32s(&[2, 2, 4, LINK_ERR_ERROR]));
@@ -145,7 +154,11 @@ async fn serve_spice(mut s: DuplexStream, fake: Arc<Fake>) {
     });
     let mut msgs = match ch {
         SPICE_CHANNEL_MAIN => fixture("main"),
-        SPICE_CHANNEL_DISPLAY => fixture("display"),
+        SPICE_CHANNEL_DISPLAY => {
+            let mut m = fixture("display");
+            m.truncate(fake.script.display_upto.unwrap_or(usize::MAX));
+            m
+        }
         SPICE_CHANNEL_CURSOR => fixture("cursor"),
         SPICE_CHANNEL_PLAYBACK => fixture("playback"),
         _ => vec![],
@@ -564,4 +577,126 @@ async fn unpinned_remote_is_refused() {
         "{:?}",
         r.err()
     );
+}
+
+#[tokio::test]
+async fn delegate_released_after_close() {
+    let s = start(Script::default());
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    assert!(until(5, || rec.frames() > 0).await);
+    session.close();
+    assert!(until(5, || rec.closed() == vec![None]).await);
+    // the app's delegate typically holds the Session: neither may keep the other alive
+    assert!(
+        until(5, || Arc::strong_count(&rec) == 1).await,
+        "delegate still held: {}",
+        Arc::strong_count(&rec)
+    );
+    drop(session);
+}
+
+#[tokio::test]
+async fn input_before_inputs_link_is_dropped() {
+    let link = Arc::new(Notify::new());
+    let s = start(Script {
+        delay_link: Some((SPICE_CHANNEL_INPUTS, link.clone())),
+        ..Script::default()
+    });
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    sleep(Duration::from_millis(200)).await;
+    // stale input must not replay once the channel is up
+    session.key(0x00, true);
+    session.key(0x00, false);
+    for x in 0..1000 {
+        session.mouse_move(x, x);
+    }
+    session.sync_modifiers(true);
+    link.notify_one();
+    assert!(until(5, || rec.last_channels().is_some_and(|c| c.inputs)).await);
+    session.key(0x0B, true); // b
+    let b = vec![0x30u32.to_le_bytes().to_vec()];
+    assert!(
+        until(5, || s
+            .fake
+            .got(SPICE_CHANNEL_INPUTS, SPICE_MSGC_INPUTS_KEY_DOWN)
+            == b)
+        .await
+    );
+    assert!(
+        s.fake
+            .got(SPICE_CHANNEL_INPUTS, SPICE_MSGC_INPUTS_MOUSE_POSITION)
+            .is_empty()
+    );
+    // the focus-time lock state is kept for the link
+    assert_eq!(
+        s.fake
+            .got(SPICE_CHANNEL_INPUTS, SPICE_MSGC_INPUTS_KEY_MODIFIERS)
+            .len(),
+        1
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn clipboard_before_agent_ready_is_sent_when_ready() {
+    let hold = Arc::new(Notify::new());
+    let s = start(Script {
+        hold_agent: Some(hold.clone()),
+        ..Script::default()
+    });
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    let grabs = || {
+        s.fake
+            .got(SPICE_CHANNEL_MAIN, SPICE_MSGC_MAIN_AGENT_DATA)
+            .iter()
+            .filter(|b| {
+                b.len() >= 8
+                    && u32::from_le_bytes(b[4..8].try_into().unwrap()) == VD_AGENT_CLIPBOARD_GRAB
+            })
+            .count()
+    };
+    session.set_clipboard_text("old".into());
+    session.set_clipboard_text("new".into());
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(grabs(), 0);
+    hold.notify_one();
+    // latest wins: one GRAB
+    assert!(until(5, || grabs() == 1).await, "{}", grabs());
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(grabs(), 1);
+    session.close();
+}
+
+#[tokio::test]
+async fn surface_create_alone_brings_a_frame() {
+    // SET_ACK, INVAL_ALL_PALETTES, SURFACE_CREATE: a new primary surface and no draw
+    let s = start(Script {
+        display_upto: Some(3),
+        ..Script::default()
+    });
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    assert!(
+        until(5, || rec.frames() > 0).await,
+        "no frame for the new surface"
+    );
+    let (w, h, _, _) = rec.frames.lock().unwrap()[0];
+    assert_eq!((w, h), surface_sizes()[0]);
+    session.close();
+}
+
+#[test]
+fn remote_config_debug_hides_pem() {
+    let c = RemoteConfig {
+        url: "https://h:8443".into(),
+        cert_pem: "-----BEGIN CERTIFICATE-----secret-cert".into(),
+        key_pem: "-----BEGIN PRIVATE KEY-----secret-key".into(),
+        pinned_sha256: None,
+    };
+    let d = format!("{c:?}");
+    assert!(d.contains("https://h:8443"), "{d}");
+    assert!(!d.contains("secret") && !d.contains("BEGIN"), "{d}");
 }

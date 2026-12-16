@@ -1,6 +1,11 @@
 //! The UniFFI surface besides [`crate::session`]: records, errors and the free functions the
 //! app calls. Everything network-bound runs on the library's own tokio runtime ([`RT`]), so
 //! the async functions can be awaited from any executor (Swift's included).
+//!
+//! Cancelling an async call on the Swift side (dropping its task) does not cancel the work on
+//! [`RT`]: it runs to its end and the result is dropped. For `Session::connect` that means a
+//! session that got connected is dropped right away, which closes it; its delegate may still
+//! get `on_channels` and `on_closed(None)` for a session the app never received.
 
 use std::sync::LazyLock;
 
@@ -31,7 +36,7 @@ pub(crate) async fn on_rt<T: Send + 'static>(
 }
 
 /// An Incus server and the client identity trusted by it.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct RemoteConfig {
     /// `https://host:8443`
     pub url: String,
@@ -40,6 +45,18 @@ pub struct RemoteConfig {
     /// SHA-256 of the trusted server certificate (hex; `:` and case ignored). `None` until the
     /// user accepted one from [`probe_fingerprint`]: connections then fail with `NotPinned`.
     pub pinned_sha256: Option<String>,
+}
+
+/// The PEMs (the private key in particular) never end up in logs.
+impl std::fmt::Debug for RemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConfig")
+            .field("url", &self.url)
+            .field("cert_pem", &"<redacted>")
+            .field("key_pem", &"<redacted>")
+            .field("pinned_sha256", &self.pinned_sha256)
+            .finish()
+    }
 }
 
 impl From<RemoteConfig> for IncusRemote {

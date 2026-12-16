@@ -17,7 +17,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -59,6 +59,11 @@ const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const MAX_SCROLL_NOTCHES: u32 = 10;
 
 /// Implemented by the app. See the module docs for threading.
+///
+/// The session holds the delegate until `on_closed`, then lets it go; no callback comes after
+/// that. The `Session` does not hold the delegate, so a delegate may keep its `Session`, but it
+/// should drop it in `on_closed` (and a session the app wants gone must be `close()`d, as the
+/// running session keeps the delegate, and with it the `Session`, alive).
 #[uniffi::export(with_foreign)]
 pub trait SessionDelegate: Send + Sync {
     /// The whole primary surface, BGRA top-down (`premultipliedFirst | byteOrder32Little`),
@@ -87,22 +92,21 @@ pub trait SessionDelegate: Send + Sync {
     fn on_closed(&self, error: Option<String>);
 }
 
-/// What every channel task can reach.
-struct Shared {
-    delegate: Arc<dyn SessionDelegate>,
+/// Switches the `Session` methods flip and the channel tasks read.
+#[derive(Default)]
+struct Flags {
     visible: AtomicBool,
-    /// Send the next frame even without a change (the app was hidden).
+    /// Send the next frame even without a change (shown again, new surface size).
     force_frame: AtomicBool,
-    channels: Mutex<ChannelState>,
+    /// The inputs channel is up: input before that (or after it failed) is dropped.
+    inputs_up: AtomicBool,
 }
 
-impl Shared {
-    /// Reports under the lock, so concurrent updates reach the app in order.
-    fn update_channels(&self, f: impl FnOnce(&mut ChannelState)) {
-        let mut c = self.channels.lock().unwrap();
-        f(&mut c);
-        self.delegate.on_channels(*c);
-    }
+/// What every channel task can reach. Only the tasks hold it (not `Session`), so the
+/// delegate goes away with the last task, after `on_closed`.
+struct Shared {
+    delegate: Arc<dyn SessionDelegate>,
+    flags: Arc<Flags>,
 }
 
 fn set_up(c: &mut ChannelState, ty: u8, up: bool) {
@@ -123,6 +127,9 @@ enum MainCmd {
     Resize(u32, u32),
 }
 
+/// Commands waiting for the main or inputs task; more are dropped.
+const INPUT_QUEUE: usize = 256;
+
 enum InputCmd {
     Key(u16, bool),
     Move(u32, u32),
@@ -134,10 +141,22 @@ enum InputCmd {
 
 #[derive(uniffi::Object)]
 pub struct Session {
-    main: mpsc::UnboundedSender<MainCmd>,
-    inputs: mpsc::UnboundedSender<InputCmd>,
-    shared: Arc<Shared>,
+    main: mpsc::Sender<MainCmd>,
+    inputs: mpsc::Sender<InputCmd>,
+    flags: Arc<Flags>,
     close: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Session {
+    /// Queues input for the inputs channel. Without it (not linked yet, failed, queue full)
+    /// input is dropped: stale keys and moves replayed later would be worse than lost ones.
+    /// The Caps Lock sync is kept for when the channel comes up.
+    fn input(&self, cmd: InputCmd) {
+        if self.flags.inputs_up.load(Ordering::SeqCst) || matches!(cmd, InputCmd::SyncModifiers(_))
+        {
+            let _ = self.inputs.try_send(cmd);
+        }
+    }
 }
 
 #[uniffi::export]
@@ -159,58 +178,64 @@ impl Session {
 
     /// A macOS virtual keycode (`kVK_*`) went down or up. Keys with no PC equivalent are ignored.
     pub fn key(&self, mac_keycode: u16, down: bool) {
-        let _ = self.inputs.send(InputCmd::Key(mac_keycode, down));
+        self.input(InputCmd::Key(mac_keycode, down));
     }
 
     /// Releases every key still held (call when the window loses focus).
     pub fn release_all_keys(&self) {
-        let _ = self.inputs.send(InputCmd::ReleaseAll);
+        self.input(InputCmd::ReleaseAll);
     }
 
     /// Tells the guest the host's Caps Lock state (call when the window gains focus).
     pub fn sync_modifiers(&self, caps_lock: bool) {
-        let _ = self.inputs.send(InputCmd::SyncModifiers(caps_lock));
+        self.input(InputCmd::SyncModifiers(caps_lock));
     }
 
     /// Absolute pointer position in guest pixels (the button state is tracked from
     /// `mouse_button`).
     pub fn mouse_move(&self, x: u32, y: u32) {
-        let _ = self.inputs.send(InputCmd::Move(x, y));
+        self.input(InputCmd::Move(x, y));
     }
 
     /// SPICE button numbers: 1 left, 2 middle, 3 right, 6 side, 7 extra.
     pub fn mouse_button(&self, button: u8, down: bool) {
-        let _ = self.inputs.send(InputCmd::Button(button, down));
+        self.input(InputCmd::Button(button, down));
     }
 
     /// Wheel notches: positive scrolls up, negative down.
     pub fn scroll(&self, dy: i32) {
-        let _ = self.inputs.send(InputCmd::Scroll(dy));
+        self.input(InputCmd::Scroll(dy));
     }
 
-    /// Puts text on the guest clipboard (needs the agent: `on_agent(true)`).
+    /// Puts text on the guest clipboard. Before the agent is ready the latest text is kept and
+    /// sent once it is.
     pub fn set_clipboard_text(&self, text: String) {
-        let _ = self.main.send(MainCmd::Clipboard(text));
+        let _ = self.main.try_send(MainCmd::Clipboard(text));
     }
 
     /// Asks the guest to resize its screen. Before the agent is ready the latest size is kept
     /// and sent once it is (also again after the agent reconnects).
     pub fn request_resize(&self, width: u32, height: u32) {
-        let _ = self.main.send(MainCmd::Resize(width, height));
+        let _ = self.main.try_send(MainCmd::Resize(width, height));
     }
 
     /// Hidden (background, minimized): no `on_frame` and no audio samples. Showing it again
     /// brings a frame at once.
     pub fn set_visible(&self, visible: bool) {
-        let was = self.shared.visible.swap(visible, Ordering::SeqCst);
+        let was = self.flags.visible.swap(visible, Ordering::SeqCst);
         if visible && !was {
-            self.shared.force_frame.store(true, Ordering::SeqCst);
+            self.flags.force_frame.store(true, Ordering::SeqCst);
         }
     }
 
     /// Ends the session; `on_closed(None)` follows. Dropping the `Session` does the same.
     pub fn close(&self) {
-        if let Some(tx) = self.close.lock().unwrap().take() {
+        if let Some(tx) = self
+            .close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             let _ = tx.send(());
         }
     }
@@ -241,31 +266,25 @@ async fn start(
         msg: "SPICE link timed out".into(),
     })??;
 
-    let (main_tx, main_rx) = mpsc::unbounded_channel();
-    let (inputs_tx, inputs_rx) = mpsc::unbounded_channel();
+    let (main_tx, main_rx) = mpsc::channel(INPUT_QUEUE);
+    let (inputs_tx, inputs_rx) = mpsc::channel(INPUT_QUEUE);
     let (close_tx, close_rx) = oneshot::channel();
+    let flags = Arc::new(Flags {
+        visible: AtomicBool::new(true),
+        ..Flags::default()
+    });
     let shared = Arc::new(Shared {
         delegate,
-        visible: AtomicBool::new(true),
-        force_frame: AtomicBool::new(false),
-        channels: Mutex::new(ChannelState::default()),
+        flags: flags.clone(),
     });
     let keymap = KeymapOptions {
         option_as_altgr: options.option_as_altgr,
     };
-    tokio::spawn(run(
-        op,
-        ms,
-        shared.clone(),
-        keymap,
-        main_rx,
-        inputs_rx,
-        close_rx,
-    ));
+    tokio::spawn(run(op, ms, shared, keymap, main_rx, inputs_rx, close_rx));
     Ok(Arc::new(Session {
         main: main_tx,
         inputs: inputs_tx,
-        shared,
+        flags,
         close: Mutex::new(Some(close_tx)),
     }))
 }
@@ -277,10 +296,11 @@ async fn run(
     main_stream: SpiceStream,
     shared: Arc<Shared>,
     keymap: KeymapOptions,
-    main_rx: mpsc::UnboundedReceiver<MainCmd>,
-    inputs_rx: mpsc::UnboundedReceiver<InputCmd>,
+    main_rx: mpsc::Receiver<MainCmd>,
+    inputs_rx: mpsc::Receiver<InputCmd>,
     mut close_rx: oneshot::Receiver<()>,
 ) {
+    let d = shared.delegate.clone();
     let (list_tx, list_rx) = oneshot::channel();
     let main_chan = MainChan {
         st: MainState::default(),
@@ -288,6 +308,7 @@ async fn run(
         list: Some(list_tx),
         ready: false,
         size: None,
+        clip: None,
     };
     let mut main = tokio::spawn(drive(main_stream, "main", main_chan, main_rx, vec![]));
     let mut tasks = JoinSet::new();
@@ -299,10 +320,15 @@ async fn run(
     let reason = match linked {
         Err(r) => r,
         Ok(linked) => {
-            shared.update_channels(|c| linked.iter().for_each(|l| set_up(c, l.0, true)));
+            // channel state is owned here, so the app sees the updates in order
+            let mut state = ChannelState::default();
+            linked.iter().for_each(|l| set_up(&mut state, l.0, true));
+            d.on_channels(state);
+            let (down_tx, mut down_rx) = mpsc::unbounded_channel();
             let mut inputs_rx = Some(inputs_rx);
             for (ty, s, caps) in linked {
                 let sh = shared.clone();
+                let down = down_tx.clone();
                 match ty {
                     SPICE_CHANNEL_DISPLAY => {
                         let ch = DisplayChan {
@@ -311,8 +337,8 @@ async fn run(
                             shared: sh.clone(),
                         };
                         let start = display_start(&caps);
-                        let (_, rx) = mpsc::unbounded_channel::<()>();
-                        tasks.spawn(watch(sh, ty, drive(s, "display", ch, rx, start)));
+                        let (_, rx) = mpsc::channel::<()>(1);
+                        tasks.spawn(watch(down, ty, drive(s, "display", ch, rx, start)));
                     }
                     SPICE_CHANNEL_CURSOR => {
                         let ch = CursorChan {
@@ -320,37 +346,54 @@ async fn run(
                             shared: sh.clone(),
                             last: None,
                         };
-                        let (_, rx) = mpsc::unbounded_channel::<()>();
-                        tasks.spawn(watch(sh, ty, drive(s, "cursor", ch, rx, vec![])));
+                        let (_, rx) = mpsc::channel::<()>(1);
+                        tasks.spawn(watch(down, ty, drive(s, "cursor", ch, rx, vec![])));
                     }
                     SPICE_CHANNEL_PLAYBACK => {
                         let ch = PlaybackChan {
                             st: PlaybackState::default(),
                             shared: sh.clone(),
                         };
-                        let (_, rx) = mpsc::unbounded_channel::<()>();
-                        tasks.spawn(watch(sh, ty, drive(s, "playback", ch, rx, vec![])));
+                        let (_, rx) = mpsc::channel::<()>(1);
+                        tasks.spawn(watch(down, ty, drive(s, "playback", ch, rx, vec![])));
                     }
                     SPICE_CHANNEL_INPUTS => {
                         let Some(rx) = inputs_rx.take() else { continue };
+                        sh.flags.inputs_up.store(true, Ordering::SeqCst);
                         let ch = InputsChan {
                             st: InputsState::default(),
                             keymap,
                             held: Vec::new(),
                         };
-                        tasks.spawn(watch(sh, ty, drive(s, "inputs", ch, rx, vec![])));
+                        tasks.spawn(watch(down, ty, drive(s, "inputs", ch, rx, vec![])));
                     }
                     _ => {}
                 }
             }
-            ending(&mut close_rx, &mut main, &op).await
+            // no inputs channel: nothing may wait for it
+            drop(inputs_rx);
+            loop {
+                tokio::select! {
+                    r = ending(&mut close_rx, &mut main, &op) => break r,
+                    Some(ty) = down_rx.recv() => {
+                        if ty == SPICE_CHANNEL_INPUTS {
+                            shared.flags.inputs_up.store(false, Ordering::SeqCst);
+                        }
+                        set_up(&mut state, ty, false);
+                        d.on_channels(state);
+                    }
+                }
+            }
         }
     };
     main.abort();
     let _ = main.await;
     tasks.shutdown().await;
     drop(op);
-    shared.delegate.on_closed(reason);
+    shared.flags.inputs_up.store(false, Ordering::SeqCst);
+    // the tasks are gone: after this the delegate is only held by `d`, dropped on return
+    drop(shared);
+    d.on_closed(reason);
 }
 
 /// Waits for the end of the session: `None` when the app closed it.
@@ -411,13 +454,17 @@ async fn link_channels(
         .collect()
 }
 
-/// Runs a linked non-main channel and marks it down when it ends (an error there is not
-/// fatal).
-async fn watch(shared: Arc<Shared>, ty: u8, chan: impl Future<Output = Result<(), SpiceError>>) {
+/// Runs a linked non-main channel and reports it to the supervisor when it ends (an error
+/// there is not fatal).
+async fn watch(
+    down: mpsc::UnboundedSender<u8>,
+    ty: u8,
+    chan: impl Future<Output = Result<(), SpiceError>>,
+) {
     if let Err(e) = chan.await {
         eprintln!("otterspice: channel {ty} ended: {e}");
     }
-    shared.update_channels(|c| set_up(c, ty, false));
+    let _ = down.send(ty);
 }
 
 /// One channel's behaviour on top of [`drive`].
@@ -448,7 +495,7 @@ async fn drive<S, C>(
     s: S,
     name: &'static str,
     mut ch: C,
-    mut cmds: mpsc::UnboundedReceiver<C::Cmd>,
+    mut cmds: mpsc::Receiver<C::Cmd>,
     start: Vec<Outgoing>,
 ) -> Result<(), SpiceError>
 where
@@ -523,6 +570,8 @@ struct MainChan {
     ready: bool,
     /// Last `request_resize`, sent (again) whenever the agent becomes ready.
     size: Option<(u32, u32)>,
+    /// Clipboard text set before the agent was ready (latest wins), sent when it is.
+    clip: Option<String>,
 }
 
 impl MainChan {
@@ -542,6 +591,9 @@ impl MainChan {
                     d.on_agent(true);
                     if let Some((w, h)) = self.size {
                         out.extend(agent_out(self.st.agent.set_monitor_size(w, h)));
+                    }
+                    if let Some(t) = self.clip.take() {
+                        out.extend(agent_out(self.st.agent.set_clipboard_text(t)));
                     }
                 }
                 AgentEvent::ClipboardOffered => {
@@ -572,6 +624,10 @@ impl Channel for MainChan {
 
     fn on_cmd(&mut self, cmd: MainCmd) -> Vec<Outgoing> {
         match cmd {
+            MainCmd::Clipboard(t) if !self.ready => {
+                self.clip = Some(t);
+                Vec::new()
+            }
             MainCmd::Clipboard(t) => agent_out(self.st.agent.set_clipboard_text(t)),
             MainCmd::Resize(w, h) => {
                 self.size = Some((w, h));
@@ -594,19 +650,28 @@ impl Channel for DisplayChan {
     type Cmd = ();
 
     fn on_msg(&mut self, ty: u16, body: &[u8]) -> Result<Vec<Outgoing>, SpiceError> {
-        handle_display((ty, body), &mut self.surfaces, &mut self.caches)
+        let size =
+            |s: &HashMap<u32, Surface>| s.values().find(|s| s.primary).map(|s| (s.width, s.height));
+        let before = size(&self.surfaces);
+        let out = handle_display((ty, body), &mut self.surfaces, &mut self.caches);
+        if size(&self.surfaces).is_some_and(|now| Some(now) != before) {
+            // a new primary surface is not dirty: the app still needs a frame at the new size
+            self.shared.flags.force_frame.store(true, Ordering::SeqCst);
+        }
+        out
     }
 
     fn on_tick(&mut self) {
-        if !self.shared.visible.load(Ordering::SeqCst) {
+        if !self.shared.flags.visible.load(Ordering::SeqCst) {
             return;
         }
         let Some(s) = self.surfaces.values_mut().find(|s| s.primary) else {
             return;
         };
-        let force = self.shared.force_frame.swap(false, Ordering::SeqCst);
+        let force = self.shared.flags.force_frame.swap(false, Ordering::SeqCst);
         if s.take_dirty().is_some() || force {
             // shortcut: pełna kopia ramki przez FFI, przejść na IOSurface/wspólną pamięć, gdy profil pokaże >10% CPU przy 1440p
+            // (in fact ~3 copies per frame: this clone, the RustBuffer, Swift's Data)
             self.shared
                 .delegate
                 .on_frame(s.width, s.height, s.stride, s.pixels.clone());
@@ -665,7 +730,7 @@ impl Channel for PlaybackChan {
                     })
                 }
                 playback::AudioEvent::AudioData(samples) => {
-                    if self.shared.visible.load(Ordering::SeqCst) {
+                    if self.shared.flags.visible.load(Ordering::SeqCst) {
                         d.on_audio(AudioEvent::Data { samples });
                     }
                 }
