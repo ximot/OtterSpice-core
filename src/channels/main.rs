@@ -87,7 +87,7 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
         }
         SPICE_MSG_MAIN_AGENT_DISCONNECTED => st.agent.on_disconnected(),
         SPICE_MSG_MAIN_AGENT_TOKEN => st.agent.add_tokens(le32(b, 0)?),
-        SPICE_MSG_MAIN_AGENT_DATA => st.agent.on_data(b)?,
+        SPICE_MSG_MAIN_AGENT_DATA => st.agent.on_data(b),
         _ => {}
     }
     // Whatever the agent has queued (the announce, replies, a token just granted) goes out now.

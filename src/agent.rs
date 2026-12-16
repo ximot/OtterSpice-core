@@ -3,9 +3,11 @@
 //! spice-gtk `src/channel-main.c` (`agent_msg_queue_many`, `agent_clipboard_*`,
 //! `spice_main_channel_send_monitor_config`, `main_agent_handle_msg`).
 //!
-//! `MainState` owns an [`Agent`]; `handle_main` feeds it and flushes it. Whoever else queues
-//! something (`set_clipboard_text`, `set_monitor_size`, `request_clipboard`) calls
-//! [`Agent::flush`] and writes the result to the main channel.
+//! `MainState` owns an [`Agent`]; `handle_main` feeds it and flushes it. The calls that queue
+//! something (`set_clipboard_text`, `set_monitor_size`, `request_clipboard`) flush as well and
+//! return the AGENT_DATA messages to write to the main channel, so nothing can be forgotten.
+//! A bad guest message never fails the channel: it is dropped and reported as
+//! [`AgentEvent::Dropped`].
 
 use std::collections::VecDeque;
 
@@ -19,9 +21,11 @@ const HEADER: usize = 20;
 /// Largest agent message we accept from the guest or build ourselves (header excluded).
 /// Hostile `VDAgentMessage.size` values are refused before anything is allocated for them.
 pub const MAX_MESSAGE_SIZE: usize = 16 << 20;
-/// Cap on queued-but-unsent data when the guest keeps asking for our clipboard while the
-/// server grants no tokens. shortcut: the guest's request is then dropped, not queued.
-const MAX_PENDING_BYTES: usize = 2 * MAX_MESSAGE_SIZE;
+/// Cap on queued-but-unsent chunks (so at most 32 MiB) while the server grants no tokens: a
+/// message that does not fit is refused whole (guest-triggered replies are dropped).
+pub const MAX_PENDING_CHUNKS: usize = 16 * 1024;
+/// Cap on events waiting for `take_events`; further ones are dropped.
+pub const MAX_EVENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AgentError {
@@ -37,16 +41,27 @@ pub enum AgentError {
     TooLarge,
     #[error("invalid monitor size")]
     InvalidSize,
+    /// Too much is waiting for tokens from the server; nothing was queued.
+    #[error("agent queue full")]
+    QueueFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
+    /// The agent connected or went away (raw main channel state: its capabilities are not
+    /// known yet, see `AgentReady`).
     AgentConnected(bool),
+    /// The guest announced its capabilities: clipboard and monitors config can be used now.
+    AgentReady,
     /// The guest grabbed the clipboard with text: ask for it with `request_clipboard`.
     ClipboardOffered,
     ClipboardText(String),
+    /// Our `request_clipboard` was answered without text.
+    ClipboardFailed,
     /// The guest let go of the clipboard.
     ClipboardReleased,
+    /// A guest message was ignored: malformed, oversized or out of sync (the reason).
+    Dropped(&'static str),
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -58,8 +73,19 @@ pub struct Agent {
     tokens: u32,
     /// Chunks of at most `VD_AGENT_MAX_DATA_SIZE` bytes, each the body of one AGENT_DATA.
     pending_out: VecDeque<Vec<u8>>,
+    /// Chunks flushed so far on this connection (with `pending_out.len()`: queue positions).
+    sent: u64,
+    /// Queue position of our last ANNOUNCE / NONE reply to the guest; one waiting is enough.
+    announce_reply_at: Option<u64>,
+    none_reply_at: Option<u64>,
     /// Guest message being reassembled (header included).
     rx: Vec<u8>,
+    /// Bytes of an oversized guest message still to be discarded.
+    skip: usize,
+    /// The guest's framing is broken (bad protocol): ignore its data until it reconnects.
+    desync: bool,
+    /// The guest announced its capabilities.
+    ready: bool,
     events: Vec<AgentEvent>,
     /// Text we grabbed the clipboard with; sent on the guest's REQUEST.
     our_text: Option<String>,
@@ -111,8 +137,9 @@ impl Agent {
             events: std::mem::take(&mut self.events),
             ..Agent::default()
         };
-        self.events.push(AgentEvent::AgentConnected(true));
-        self.queue(VD_AGENT_ANNOUNCE_CAPABILITIES, &announce(1));
+        self.push_event(AgentEvent::AgentConnected(true));
+        // the first message of a connection always fits
+        let _ = self.queue(VD_AGENT_ANNOUNCE_CAPABILITIES, &announce(1));
     }
 
     pub(crate) fn on_disconnected(&mut self) {
@@ -122,7 +149,7 @@ impl Agent {
                 events: std::mem::take(&mut self.events),
                 ..Agent::default()
             };
-            self.events.push(AgentEvent::AgentConnected(false));
+            self.push_event(AgentEvent::AgentConnected(false));
         }
     }
 
@@ -137,6 +164,7 @@ impl Agent {
             .len()
             .min(usize::try_from(self.tokens).unwrap_or(usize::MAX));
         self.tokens -= n as u32; // n <= tokens
+        self.sent += n as u64;
         self.pending_out
             .drain(..n)
             .map(|body| Outgoing {
@@ -174,10 +202,27 @@ impl Agent {
         }
     }
 
+    fn push_event(&mut self, e: AgentEvent) {
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(e);
+        }
+    }
+
+    /// Reports an ignored guest message (once in a row: a flood adds nothing).
+    fn dropped(&mut self, why: &'static str) {
+        if self.events.last() != Some(&AgentEvent::Dropped(why)) {
+            self.push_event(AgentEvent::Dropped(why));
+        }
+    }
+
     /// Wraps `payload` in a `VDAgentMessage` and queues it in chunks of
-    /// `VD_AGENT_MAX_DATA_SIZE` (the first one carries the header, as spice-gtk does).
-    /// Callers keep `payload` within `MAX_MESSAGE_SIZE`.
-    fn queue(&mut self, ty: u32, payload: &[u8]) {
+    /// `VD_AGENT_MAX_DATA_SIZE` (the first one carries the header, as spice-gtk does), unless
+    /// that would exceed `MAX_PENDING_CHUNKS`. Callers keep `payload` within `MAX_MESSAGE_SIZE`.
+    fn queue(&mut self, ty: u32, payload: &[u8]) -> Result<(), AgentError> {
+        let chunks = (HEADER + payload.len()).div_ceil(VD_AGENT_MAX_DATA_SIZE);
+        if self.pending_out.len() + chunks > MAX_PENDING_CHUNKS {
+            return Err(AgentError::QueueFull);
+        }
         let mut m = Vec::with_capacity(HEADER + payload.len());
         m.extend(VD_AGENT_PROTOCOL.to_le_bytes());
         m.extend(ty.to_le_bytes());
@@ -186,49 +231,62 @@ impl Agent {
         m.extend(payload);
         self.pending_out
             .extend(m.chunks(VD_AGENT_MAX_DATA_SIZE).map(<[u8]>::to_vec));
+        Ok(())
     }
 
-    fn queue_clipboard(&mut self, ty: u32, fields: &[u8], data: &[u8]) {
+    fn queue_clipboard(&mut self, ty: u32, fields: &[u8], data: &[u8]) -> Result<(), AgentError> {
         let payload = [&self.clipboard_prefix(), fields, data].concat();
-        self.queue(ty, &payload);
+        self.queue(ty, &payload)
+    }
+
+    /// `queue` for a fixed reply to the guest, of which one waiting at a time is enough
+    /// (`slot` remembers where the last one was queued). Dropped when the queue is full.
+    fn queue_reply(&mut self, ty: u32, payload: &[u8], slot: fn(&mut Agent) -> &mut Option<u64>) {
+        let at = self.sent + self.pending_out.len() as u64;
+        if slot(self).is_some_and(|i| i >= self.sent) {
+            return;
+        }
+        if self.queue(ty, payload).is_ok() {
+            *slot(self) = Some(at);
+        }
     }
 
     /// Takes the clipboard (`CLIPBOARD_GRAB` with UTF8_TEXT); `text` goes out when the guest
     /// asks for it.
-    pub fn set_clipboard_text(&mut self, text: String) -> Result<(), AgentError> {
+    pub fn set_clipboard_text(&mut self, text: String) -> Result<Vec<Outgoing>, AgentError> {
         self.require(VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, "clipboard")?;
         if text.len() > MAX_MESSAGE_SIZE - 8 {
             return Err(AgentError::TooLarge);
         }
-        self.our_text = Some(text);
-        self.guest_offer = false;
-        self.awaiting_text = false;
         self.queue_clipboard(
             VD_AGENT_CLIPBOARD_GRAB,
             &VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes(),
             &[],
-        );
-        Ok(())
+        )?;
+        self.our_text = Some(text);
+        self.guest_offer = false;
+        self.awaiting_text = false;
+        Ok(self.flush())
     }
 
     /// Asks for the text the guest offered (`ClipboardOffered`); it arrives as `ClipboardText`.
-    pub fn request_clipboard(&mut self) -> Result<(), AgentError> {
+    pub fn request_clipboard(&mut self) -> Result<Vec<Outgoing>, AgentError> {
         self.require(VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, "clipboard")?;
         if !self.guest_offer {
             return Err(AgentError::NoOffer);
         }
-        self.awaiting_text = true;
         self.queue_clipboard(
             VD_AGENT_CLIPBOARD_REQUEST,
             &VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes(),
             &[],
-        );
-        Ok(())
+        )?;
+        self.awaiting_text = true;
+        Ok(self.flush())
     }
 
     /// `VD_AGENT_MONITORS_CONFIG` with one monitor at the origin, depth 32, flags 0. The size is
     /// sent as given: spice-gtk does no rounding (its `monitors_align` only places monitors).
-    pub fn set_monitor_size(&mut self, w: u32, h: u32) -> Result<(), AgentError> {
+    pub fn set_monitor_size(&mut self, w: u32, h: u32) -> Result<Vec<Outgoing>, AgentError> {
         self.require(VD_AGENT_CAP_MONITORS_CONFIG, "monitors config")?;
         if w == 0 || h == 0 {
             // a 0x0 monitor means "disabled", which needs VD_AGENT_CAP_SPARSE_MONITORS_CONFIG
@@ -240,38 +298,59 @@ impl Agent {
         self.queue(
             VD_AGENT_MONITORS_CONFIG,
             &words.map(u32::to_le_bytes).concat(),
-        );
-        Ok(())
+        )?;
+        Ok(self.flush())
     }
 
     /// One AGENT_DATA body from the server: a piece of a guest message, which may span several
-    /// chunks or share one with the next. An error drops the partial message.
-    pub(crate) fn on_data(&mut self, chunk: &[u8]) -> Result<(), SpiceError> {
-        self.rx.extend_from_slice(chunk);
-        let res = self.drain_rx();
-        if res.is_err() {
-            self.rx.clear();
+    /// chunks or share one with the next. Never fails: an oversized message is skipped to its
+    /// end (its size is in the header), a broken header (wrong protocol) leaves no way to find
+    /// the next message, so the guest's data is ignored until it reconnects; a message that
+    /// does not parse is dropped. All of these are reported as `AgentEvent::Dropped`.
+    pub(crate) fn on_data(&mut self, mut chunk: &[u8]) {
+        if self.desync {
+            return;
         }
-        res
-    }
-
-    fn drain_rx(&mut self) -> Result<(), SpiceError> {
-        while self.rx.len() >= HEADER {
-            if le32(&self.rx, 0)? != VD_AGENT_PROTOCOL {
-                return Err(SpiceError::Malformed("bad agent protocol"));
-            }
-            let size = le32(&self.rx, 16)? as usize;
-            if size > MAX_MESSAGE_SIZE {
-                return Err(SpiceError::TooLarge);
-            }
-            if self.rx.len() < HEADER + size {
+        let n = self.skip.min(chunk.len());
+        self.skip -= n;
+        chunk = &chunk[n..];
+        if chunk.is_empty() {
+            return;
+        }
+        let mut rx = std::mem::take(&mut self.rx);
+        rx.extend_from_slice(chunk);
+        // `pos` walks the buffer; the consumed prefix goes away once, at the end
+        let mut pos = 0;
+        while let Some(h) = rx.get(pos..pos + HEADER) {
+            let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
+            if word(0) != VD_AGENT_PROTOCOL {
+                self.dropped("bad agent protocol");
+                self.desync = true;
+                pos = rx.len();
                 break;
             }
-            let ty = le32(&self.rx, 4)?;
-            let msg: Vec<u8> = self.rx.drain(..HEADER + size).skip(HEADER).collect();
-            self.handle(ty, &msg)?;
+            let (ty, size) = (word(4), word(16) as usize);
+            let (total, have) = (HEADER + size, rx.len() - pos);
+            if size > MAX_MESSAGE_SIZE {
+                // refused before anything is allocated for it; its body is thrown away as it comes
+                self.dropped("oversized agent message");
+                if have < total {
+                    self.skip = total - have;
+                    pos = rx.len();
+                    break;
+                }
+            } else if have < total {
+                break;
+            } else if let Err(e) = self.handle(ty, &rx[pos + HEADER..pos + total]) {
+                self.dropped(match e {
+                    SpiceError::Malformed(why) => why,
+                    _ => "bad agent message",
+                });
+            }
+            pos += total;
         }
-        Ok(())
+        rx.drain(..pos);
+        self.rx = rx;
     }
 
     /// Splits off the selection prefix when negotiated; without it everything is CLIPBOARD.
@@ -291,7 +370,13 @@ impl Agent {
             let request = le32(p, 0)?;
             self.caps = le32(p, 4).unwrap_or(0);
             if request != 0 {
-                self.queue(VD_AGENT_ANNOUNCE_CAPABILITIES, &announce(0));
+                self.queue_reply(VD_AGENT_ANNOUNCE_CAPABILITIES, &announce(0), |a| {
+                    &mut a.announce_reply_at
+                });
+            }
+            if !self.ready {
+                self.ready = true;
+                self.push_event(AgentEvent::AgentReady);
             }
             return Ok(());
         }
@@ -319,18 +404,15 @@ impl Agent {
                     .iter()
                     .any(|t| *t == VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
                 if self.guest_offer {
-                    self.events.push(AgentEvent::ClipboardOffered);
+                    self.push_event(AgentEvent::ClipboardOffered);
                 }
             }
             VD_AGENT_CLIPBOARD_REQUEST if clipboard => {
                 let want = le32(p, 0)?;
-                match &self.our_text {
-                    Some(text)
-                        if want == VD_AGENT_CLIPBOARD_UTF8_TEXT
-                            && self.pending_bytes() + text.len() <= MAX_PENDING_BYTES =>
-                    {
-                        let text = text.clone();
-                        self.queue_clipboard(
+                match self.our_text.clone() {
+                    Some(text) if want == VD_AGENT_CLIPBOARD_UTF8_TEXT => {
+                        // dropped when the queue is full
+                        let _ = self.queue_clipboard(
                             VD_AGENT_CLIPBOARD,
                             &VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes(),
                             text.as_bytes(),
@@ -338,31 +420,32 @@ impl Agent {
                     }
                     // nothing to give: answer with type NONE, as spice-gtk does, instead of
                     // leaving the guest waiting
-                    _ => self.queue_clipboard(
-                        VD_AGENT_CLIPBOARD,
-                        &VD_AGENT_CLIPBOARD_NONE.to_le_bytes(),
-                        &[],
-                    ),
+                    _ => {
+                        let payload = [
+                            self.clipboard_prefix(),
+                            VD_AGENT_CLIPBOARD_NONE.to_le_bytes().to_vec(),
+                        ]
+                        .concat();
+                        self.queue_reply(VD_AGENT_CLIPBOARD, &payload, |a| &mut a.none_reply_at);
+                    }
                 }
             }
             VD_AGENT_CLIPBOARD if clipboard && self.awaiting_text => {
                 self.awaiting_text = false;
                 if le32(p, 0)? == VD_AGENT_CLIPBOARD_UTF8_TEXT {
                     let text = String::from_utf8_lossy(&p[4..]).into_owned();
-                    self.events.push(AgentEvent::ClipboardText(text));
+                    self.push_event(AgentEvent::ClipboardText(text));
+                } else {
+                    self.push_event(AgentEvent::ClipboardFailed);
                 }
             }
             VD_AGENT_CLIPBOARD_RELEASE if clipboard => {
                 self.guest_offer = false;
                 self.awaiting_text = false;
-                self.events.push(AgentEvent::ClipboardReleased);
+                self.push_event(AgentEvent::ClipboardReleased);
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn pending_bytes(&self) -> usize {
-        self.pending_out.iter().map(Vec::len).sum()
     }
 }

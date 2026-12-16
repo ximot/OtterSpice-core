@@ -2,7 +2,7 @@
 //! and reassembly. Everything goes through `handle_main`, the way the main channel drives it.
 
 use otterspice_core::{
-    agent::{AgentError, AgentEvent},
+    agent::{AgentError, AgentEvent, MAX_EVENTS, MAX_PENDING_CHUNKS},
     channels::{
         common::Outgoing,
         main::{MainState, handle_main},
@@ -55,16 +55,19 @@ fn setup(caps: u32, tokens: u32) -> MainState {
     .unwrap();
     let out = feed(&mut st, &msg(6, &u32s(&[0, caps]))).unwrap();
     assert!(out.is_empty(), "a reply (request 0) is not answered");
-    assert_eq!(st.agent.take_events(), [AgentEvent::AgentConnected(true)]);
+    assert_eq!(
+        st.agent.take_events(),
+        [AgentEvent::AgentConnected(true), AgentEvent::AgentReady]
+    );
     st
 }
 
 #[test]
 fn clipboard_roundtrip() {
     let mut st = setup(ALL, 100);
-    st.agent.set_clipboard_text(TEXT.into()).unwrap();
+    let out = st.agent.set_clipboard_text(TEXT.into()).unwrap();
     // GRAB: selection CLIPBOARD (0) + 3 reserved bytes, then types[] = [UTF8_TEXT]
-    assert_eq!(bodies(st.agent.flush()), [msg(7, &u32s(&[0, 1]))]);
+    assert_eq!(bodies(out), [msg(7, &u32s(&[0, 1]))]);
     // the text only leaves on the guest's REQUEST(selection 0, UTF8_TEXT)
     let out = feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
     let mut reply = u32s(&[0, 1]);
@@ -87,8 +90,8 @@ fn guest_clipboard_arrives_even_in_tiny_chunks() {
     assert!(feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap().is_empty());
     assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
 
-    st.agent.request_clipboard().unwrap();
-    assert_eq!(bodies(st.agent.flush()), [msg(8, &u32s(&[0, 1]))]);
+    let out = st.agent.request_clipboard().unwrap();
+    assert_eq!(bodies(out), [msg(8, &u32s(&[0, 1]))]);
 
     let mut data = u32s(&[0, 1]);
     data.extend(TEXT.as_bytes());
@@ -127,13 +130,11 @@ fn request_we_cannot_serve_gets_type_none() {
     assert_eq!(bodies(out), [msg(4, &u32s(&[0, 0]))]);
     // the guest grabbing the clipboard ends our ownership
     st.agent.set_clipboard_text(TEXT.into()).unwrap();
-    st.agent.flush();
     feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap();
     let out = feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
     assert_eq!(bodies(out), [msg(4, &u32s(&[0, 0]))]);
     // an image request is not served either
     st.agent.set_clipboard_text(TEXT.into()).unwrap();
-    st.agent.flush();
     let out = feed(&mut st, &msg(8, &u32s(&[0, 2]))).unwrap();
     assert_eq!(bodies(out), [msg(4, &u32s(&[0, 0]))]);
 }
@@ -141,8 +142,8 @@ fn request_we_cannot_serve_gets_type_none() {
 #[test]
 fn without_selection_cap_there_is_no_prefix() {
     let mut st = setup(NO_SEL, 100);
-    st.agent.set_clipboard_text("x".into()).unwrap();
-    assert_eq!(bodies(st.agent.flush()), [msg(7, &u32s(&[1]))]);
+    let out = st.agent.set_clipboard_text("x".into()).unwrap();
+    assert_eq!(bodies(out), [msg(7, &u32s(&[1]))]);
     let out = feed(&mut st, &msg(8, &u32s(&[1]))).unwrap();
     let mut reply = u32s(&[1]);
     reply.push(b'x');
@@ -150,8 +151,8 @@ fn without_selection_cap_there_is_no_prefix() {
 
     feed(&mut st, &msg(7, &u32s(&[1]))).unwrap();
     assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
-    st.agent.request_clipboard().unwrap();
-    assert_eq!(bodies(st.agent.flush()), [msg(8, &u32s(&[1]))]);
+    let out = st.agent.request_clipboard().unwrap();
+    assert_eq!(bodies(out), [msg(8, &u32s(&[1]))]);
 }
 
 #[test]
@@ -159,8 +160,8 @@ fn large_paste_is_chunked() {
     let text = "ż".repeat(51_200); // 102 400 bytes
     // 3 tokens: one is gone for our announce, one goes to the GRAB, one to the first chunk
     let mut st = setup(ALL, 3);
-    st.agent.set_clipboard_text(text.clone()).unwrap();
-    assert_eq!(bodies(st.agent.flush()).len(), 1);
+    let out = st.agent.set_clipboard_text(text.clone()).unwrap();
+    assert_eq!(bodies(out).len(), 1);
     assert_eq!(st.agent.tokens(), 1);
 
     let mut sent = bodies(feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap());
@@ -241,18 +242,18 @@ fn nothing_is_sent_before_the_guest_announced_its_caps() {
 #[test]
 fn monitors_config_bytes() {
     let mut st = setup(ALL, 100);
-    st.agent.set_monitor_size(1440, 900).unwrap();
+    let out = st.agent.set_monitor_size(1440, 900).unwrap();
     // VDAgentMessage{1, MONITORS_CONFIG 2, opaque 0, size 28}, then VDAgentMonitorsConfig
     // {num_of_monitors 1, flags 0} and one VDAgentMonConfig {height 900, width 1440, depth 32,
     // x 0, y 0}: note height comes before width.
     assert_eq!(
-        bodies(st.agent.flush()),
+        bodies(out),
         [u32s(&[1, 2, 0, 0, 28, 1, 0, 900, 1440, 32, 0, 0])]
     );
     // spice-gtk sends the width as it is (no rounding to 8)
-    st.agent.set_monitor_size(1366, 768).unwrap();
+    let out = st.agent.set_monitor_size(1366, 768).unwrap();
     assert_eq!(
-        bodies(st.agent.flush()),
+        bodies(out),
         [u32s(&[1, 2, 0, 0, 28, 1, 0, 768, 1366, 32, 0, 0])]
     );
     // 0 would disable the monitor, which needs SPARSE_MONITORS_CONFIG
@@ -275,23 +276,159 @@ fn guest_request_for_caps_is_answered() {
     assert_eq!(bodies(out), [msg(6, &u32s(&[0, 0b0110_0010]))]);
 }
 
+fn dropped(st: &mut MainState) -> Vec<&'static str> {
+    st.agent
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::Dropped(why) => Some(why),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn hostile_guest_messages_are_rejected() {
-    // 16 MiB + 1 announced: refused before anything is allocated for it
+fn oversized_message_is_skipped_and_the_next_one_decodes() {
+    let valid = msg(7, &u32s(&[0, 1]));
+    let header = u32s(&[1, 4, 0, 0, (16 << 20) + 1]); // 16 MiB + 1 announced
+    // header alone, body in 1 MiB chunks (never stored), then a valid message
     let mut st = setup(ALL, 100);
-    let big = u32s(&[1, 4, 0, 0, (16 << 20) + 1]);
-    assert!(feed(&mut st, &big).is_err());
-    let huge = u32s(&[1, 4, 0, 0, u32::MAX]);
-    assert!(feed(&mut st, &huge).is_err());
-    // a wrong protocol version
-    assert!(feed(&mut st, &u32s(&[2, 4, 0, 0, 0])).is_err());
-    // the error resets the reassembly: a good message works afterwards
+    assert!(feed(&mut st, &header).unwrap().is_empty());
+    assert_eq!(dropped(&mut st), ["oversized agent message"]);
+    for _ in 0..16 {
+        feed(&mut st, &vec![0xaa; 1 << 20]).unwrap();
+    }
+    feed(&mut st, &[0xaa]).unwrap(); // the last body byte
+    feed(&mut st, &valid).unwrap();
+    assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
+
+    // the end of the oversized body and the valid message in one chunk
+    let mut st = setup(ALL, 100);
+    feed(&mut st, &header).unwrap();
+    st.agent.take_events();
+    feed(&mut st, &vec![0xaa; 16 << 20]).unwrap();
+    let mut tail = vec![0xaa];
+    tail.extend(&valid);
+    feed(&mut st, &tail).unwrap();
+    assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
+
+    // everything in a single chunk, with u32::MAX as the size
+    let mut st = setup(ALL, 100);
+    feed(&mut st, &u32s(&[1, 4, 0, 0, u32::MAX])).unwrap();
+    assert_eq!(dropped(&mut st), ["oversized agent message"]);
+    // the main channel is still alive and other messages are handled
+    assert!(st.agent.set_monitor_size(800, 600).is_ok());
+}
+
+#[test]
+fn broken_framing_does_not_kill_the_channel() {
+    let mut st = setup(ALL, 100);
+    // wrong protocol: no way to find the next message, the agent's data is ignored...
+    assert!(feed(&mut st, &[0x55; 64]).unwrap().is_empty());
+    assert_eq!(dropped(&mut st), ["bad agent protocol"]);
+    feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap();
+    assert!(st.agent.take_events().is_empty());
+    // ...until the agent reconnects
+    handle_main((SPICE_MSG_MAIN_AGENT_DISCONNECTED, &[]), &mut st).unwrap();
+    handle_main(
+        (SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS, &10u32.to_le_bytes()),
+        &mut st,
+    )
+    .unwrap();
+    feed(&mut st, &msg(6, &u32s(&[0, ALL]))).unwrap();
+    feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap();
+    assert_eq!(
+        st.agent.take_events(),
+        [
+            AgentEvent::AgentConnected(false),
+            AgentEvent::AgentConnected(true),
+            AgentEvent::AgentReady,
+            AgentEvent::ClipboardOffered
+        ]
+    );
+}
+
+#[test]
+fn malformed_messages_are_dropped_not_fatal() {
+    let mut st = setup(ALL, 100);
+    // REQUEST without a type, GRAB without the selection prefix, ANNOUNCE without request
+    for m in [msg(8, &[0, 0, 0, 0]), msg(7, &[0]), msg(6, &[])] {
+        assert!(feed(&mut st, &m).unwrap().is_empty());
+    }
+    assert_eq!(
+        dropped(&mut st),
+        [
+            "short message",
+            "short agent clipboard message",
+            "short message"
+        ]
+    );
+    // the framing is intact: the next message decodes
     feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap();
     assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
-    // truncated payloads: REQUEST without a type, GRAB without selection, ANNOUNCE without request
-    assert!(feed(&mut st, &msg(8, &[0, 0, 0, 0])).is_err());
-    assert!(feed(&mut st, &msg(7, &[0])).is_err());
-    assert!(feed(&mut st, &msg(6, &[])).is_err());
+}
+
+#[test]
+fn request_answered_without_text_is_reported() {
+    let mut st = setup(ALL, 100);
+    feed(&mut st, &msg(7, &u32s(&[0, 1]))).unwrap();
+    st.agent.request_clipboard().unwrap();
+    st.agent.take_events();
+    feed(&mut st, &msg(4, &u32s(&[0, 0]))).unwrap(); // type NONE
+    assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardFailed]);
+}
+
+#[test]
+fn guest_floods_cannot_grow_the_queue() {
+    // no tokens left after our announce: everything we answer waits in the queue
+    let mut st = setup(ALL, 1);
+    assert_eq!(st.agent.tokens(), 0);
+    for _ in 0..10_000 {
+        assert!(feed(&mut st, &msg(6, &u32s(&[1, ALL]))).unwrap().is_empty());
+        assert!(feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap().is_empty());
+    }
+    // one waiting ANNOUNCE reply and one waiting NONE reply, once the grant comes
+    let out = handle_main((SPICE_MSG_MAIN_AGENT_TOKEN, &100u32.to_le_bytes()), &mut st).unwrap();
+    assert_eq!(
+        bodies(out),
+        [msg(6, &u32s(&[0, 0b0110_0010])), msg(4, &u32s(&[0, 0]))]
+    );
+    // a fresh flood after they were sent is answered again
+    feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
+    assert_eq!(st.agent.tokens(), 97, "answered, not suppressed");
+
+    // text replies are capped by the number of queued chunks
+    let mut st = setup(ALL, 1);
+    st.agent.set_clipboard_text("ż".repeat(51_200)).unwrap();
+    for _ in 0..1000 {
+        feed(&mut st, &msg(8, &u32s(&[0, 1]))).unwrap();
+    }
+    let out = handle_main(
+        (SPICE_MSG_MAIN_AGENT_TOKEN, &u32::MAX.to_le_bytes()),
+        &mut st,
+    )
+    .unwrap();
+    assert!(out.len() <= MAX_PENDING_CHUNKS, "{} chunks", out.len());
+    assert!(out.len() > MAX_PENDING_CHUNKS - 51);
+    // our own calls say so instead of growing the queue
+    let mut st = setup(ALL, 1);
+    let mut full = false;
+    for _ in 0..=MAX_PENDING_CHUNKS {
+        full |= st.agent.set_monitor_size(800, 600) == Err(AgentError::QueueFull);
+    }
+    assert!(full);
+}
+
+#[test]
+fn many_small_messages_in_one_chunk_take_linear_time() {
+    let mut st = setup(ALL, 100);
+    let one = msg(9, &u32s(&[0])); // RELEASE
+    let chunk = one.repeat(100_000); // 2.4 MB
+    let t = std::time::Instant::now();
+    feed(&mut st, &chunk).unwrap();
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    // the event queue is capped too
+    assert_eq!(st.agent.take_events().len(), MAX_EVENTS);
 }
 
 #[test]
@@ -347,5 +484,8 @@ fn recorded_guest_traffic_offers_the_clipboard_once() {
         feed(&mut st, &b).unwrap();
     }
     // PRIMARY is ignored: a single offer
-    assert_eq!(st.agent.take_events(), [AgentEvent::ClipboardOffered]);
+    assert_eq!(
+        st.agent.take_events(),
+        [AgentEvent::AgentReady, AgentEvent::ClipboardOffered]
+    );
 }

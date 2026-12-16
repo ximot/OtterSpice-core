@@ -189,36 +189,16 @@ async fn main() -> Res<()> {
         tasks.push(tokio::spawn(display_channel(s, lr.server_channel_caps)));
     }
 
-    // Queues something through the agent and writes what the token grant allows.
-    let act = |f: &mut dyn FnMut(&mut Agent) -> Result<(), AgentError>| -> Res<()> {
-        let mut g = st.lock().unwrap();
-        f(&mut g.agent)?;
-        g.agent
-            .flush()
-            .into_iter()
-            .try_for_each(|m| out_tx.send(m))?;
+    // The calls on `Agent` return what to write; this sends it to the main channel writer.
+    let act = |f: &mut dyn FnMut(&mut Agent) -> Result<Vec<Outgoing>, AgentError>| -> Res<()> {
+        let out = f(&mut st.lock().unwrap().agent)?;
+        out.into_iter().try_for_each(|m| out_tx.send(m))?;
         Ok(())
     };
 
     // The guest announces its capabilities a moment after AGENT_START.
-    let mut waited = 0;
-    while st
-        .lock()
-        .unwrap()
-        .agent
-        .set_monitor_size(1280, 800)
-        .is_err()
-    {
-        waited += 1;
-        if waited > 100 {
-            return Err("the guest agent never announced monitors config".into());
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
+    next_event(&mut ev_rx, |e| *e == AgentEvent::AgentReady).await?;
     println!("agent ready (tokens {})", st.lock().unwrap().agent.tokens());
-    // that probe queued a real 1280x800 config (the guest is at 1280x800 anyway); send it
-    act(&mut |_| Ok(()))?;
-    sleep(Duration::from_secs(1)).await;
     let mut failed = false;
     let mut check = |name: &str, ok: bool, detail: String| {
         println!("{name}: {} {detail}", if ok { "OK" } else { "FAIL" });
