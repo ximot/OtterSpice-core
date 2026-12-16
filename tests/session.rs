@@ -700,3 +700,58 @@ fn remote_config_debug_hides_pem() {
     assert!(d.contains("https://h:8443"), "{d}");
     assert!(!d.contains("secret") && !d.contains("BEGIN"), "{d}");
 }
+
+#[tokio::test]
+async fn release_survives_a_flooded_input_queue() {
+    let s = start(Script::default());
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    assert!(until(5, || rec.last_channels().is_some_and(|c| c.inputs)).await);
+    session.key(0x00, true);
+    for i in 0..5000 {
+        session.scroll(1);
+        session.mouse_move(i, i);
+    }
+    session.key(0x00, false);
+    let up = vec![0x9Eu32.to_le_bytes().to_vec()];
+    assert!(
+        until(5, || s
+            .fake
+            .got(SPICE_CHANNEL_INPUTS, SPICE_MSGC_INPUTS_KEY_UP)
+            == up)
+        .await,
+        "key up lost: {:?}",
+        s.fake.got(SPICE_CHANNEL_INPUTS, SPICE_MSGC_INPUTS_KEY_UP)
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn click_lands_where_the_pointer_was() {
+    let s = start(Script::default());
+    let rec = Arc::new(Rec::default());
+    let session = connect(&s, &rec).await;
+    assert!(until(5, || rec.last_channels().is_some_and(|c| c.inputs)).await);
+    session.mouse_move(5, 5);
+    session.mouse_button(1, true);
+    session.mouse_move(9, 9);
+    session.mouse_button(1, false);
+    let order = || {
+        s.fake
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.0 == SPICE_CHANNEL_INPUTS && m.1 != SPICE_MSGC_INPUTS_KEY_MODIFIERS)
+            .map(|m| (m.1, m.2.first().copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![
+        (SPICE_MSGC_INPUTS_MOUSE_POSITION, 5),
+        (SPICE_MSGC_INPUTS_MOUSE_PRESS, 1),
+        (SPICE_MSGC_INPUTS_MOUSE_POSITION, 9),
+        (SPICE_MSGC_INPUTS_MOUSE_RELEASE, 1),
+    ];
+    assert!(until(5, || order() == want).await, "{:?}", order());
+    session.close();
+}

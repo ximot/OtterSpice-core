@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -100,6 +100,19 @@ struct Flags {
     force_frame: AtomicBool,
     /// The inputs channel is up: input before that (or after it failed) is dropped.
     inputs_up: AtomicBool,
+    /// Input commands sent and not yet handled by the inputs task.
+    queued: AtomicUsize,
+    /// Latest pointer position not yet taken by the inputs task (moves are coalesced).
+    pending_move: Mutex<Option<(u32, u32)>>,
+}
+
+impl Flags {
+    fn take_move(&self) -> Option<(u32, u32)> {
+        self.pending_move
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 /// What every channel task can reach. Only the tasks hold it (not `Session`), so the
@@ -127,12 +140,17 @@ enum MainCmd {
     Resize(u32, u32),
 }
 
-/// Commands waiting for the main or inputs task; more are dropped.
+/// Queued input commands beyond which presses (key/button down, wheel) are dropped. Releases,
+/// the Caps Lock sync and moves are never dropped, so nothing stays stuck down in the guest;
+/// moves are coalesced, so they cannot pile up.
 const INPUT_QUEUE: usize = 256;
 
 enum InputCmd {
     Key(u16, bool),
-    Move(u32, u32),
+    /// Send the latest position from `Flags::pending_move`, if still there.
+    Move,
+    /// A position held back for a press or release that follows it.
+    MoveTo(u32, u32),
     Button(u8, bool),
     Scroll(i32),
     ReleaseAll,
@@ -141,20 +159,40 @@ enum InputCmd {
 
 #[derive(uniffi::Object)]
 pub struct Session {
-    main: mpsc::Sender<MainCmd>,
-    inputs: mpsc::Sender<InputCmd>,
+    main: mpsc::UnboundedSender<MainCmd>,
+    inputs: mpsc::UnboundedSender<InputCmd>,
     flags: Arc<Flags>,
     close: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Session {
-    /// Queues input for the inputs channel. Without it (not linked yet, failed, queue full)
-    /// input is dropped: stale keys and moves replayed later would be worse than lost ones.
-    /// The Caps Lock sync is kept for when the channel comes up.
+    /// Queues input for the inputs channel. Without it (not linked yet, or failed) input is
+    /// dropped: stale keys and moves replayed later would be worse than lost ones. The Caps
+    /// Lock sync is kept for when the channel comes up. See [`INPUT_QUEUE`] for a full queue.
     fn input(&self, cmd: InputCmd) {
-        if self.flags.inputs_up.load(Ordering::SeqCst) || matches!(cmd, InputCmd::SyncModifiers(_))
-        {
-            let _ = self.inputs.try_send(cmd);
+        let f = &self.flags;
+        if !f.inputs_up.load(Ordering::SeqCst) && !matches!(cmd, InputCmd::SyncModifiers(_)) {
+            return;
+        }
+        // a position still pending goes first, so a click lands where the pointer was
+        if let Some((x, y)) = f.take_move() {
+            self.send_input(InputCmd::MoveTo(x, y));
+        }
+        let press = matches!(
+            cmd,
+            InputCmd::Key(_, true) | InputCmd::Button(_, true) | InputCmd::Scroll(_)
+        );
+        if press && f.queued.load(Ordering::SeqCst) >= INPUT_QUEUE {
+            return;
+        }
+        self.send_input(cmd);
+    }
+
+    fn send_input(&self, cmd: InputCmd) {
+        // counted before sending: the task may handle it (and count it down) at once
+        self.flags.queued.fetch_add(1, Ordering::SeqCst);
+        if self.inputs.send(cmd).is_err() {
+            self.flags.queued.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -194,7 +232,19 @@ impl Session {
     /// Absolute pointer position in guest pixels (the button state is tracked from
     /// `mouse_button`).
     pub fn mouse_move(&self, x: u32, y: u32) {
-        self.input(InputCmd::Move(x, y));
+        if !self.flags.inputs_up.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut pending = self
+            .flags
+            .pending_move
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // one Move in the queue at a time; it sends whatever position is latest by then
+        if pending.replace((x, y)).is_none() {
+            drop(pending);
+            self.send_input(InputCmd::Move);
+        }
     }
 
     /// SPICE button numbers: 1 left, 2 middle, 3 right, 6 side, 7 extra.
@@ -210,13 +260,13 @@ impl Session {
     /// Puts text on the guest clipboard. Before the agent is ready the latest text is kept and
     /// sent once it is.
     pub fn set_clipboard_text(&self, text: String) {
-        let _ = self.main.try_send(MainCmd::Clipboard(text));
+        let _ = self.main.send(MainCmd::Clipboard(text));
     }
 
     /// Asks the guest to resize its screen. Before the agent is ready the latest size is kept
     /// and sent once it is (also again after the agent reconnects).
     pub fn request_resize(&self, width: u32, height: u32) {
-        let _ = self.main.try_send(MainCmd::Resize(width, height));
+        let _ = self.main.send(MainCmd::Resize(width, height));
     }
 
     /// Hidden (background, minimized): no `on_frame` and no audio samples. Showing it again
@@ -266,8 +316,8 @@ async fn start(
         msg: "SPICE link timed out".into(),
     })??;
 
-    let (main_tx, main_rx) = mpsc::channel(INPUT_QUEUE);
-    let (inputs_tx, inputs_rx) = mpsc::channel(INPUT_QUEUE);
+    let (main_tx, main_rx) = mpsc::unbounded_channel();
+    let (inputs_tx, inputs_rx) = mpsc::unbounded_channel();
     let (close_tx, close_rx) = oneshot::channel();
     let flags = Arc::new(Flags {
         visible: AtomicBool::new(true),
@@ -296,8 +346,8 @@ async fn run(
     main_stream: SpiceStream,
     shared: Arc<Shared>,
     keymap: KeymapOptions,
-    main_rx: mpsc::Receiver<MainCmd>,
-    inputs_rx: mpsc::Receiver<InputCmd>,
+    main_rx: mpsc::UnboundedReceiver<MainCmd>,
+    inputs_rx: mpsc::UnboundedReceiver<InputCmd>,
     mut close_rx: oneshot::Receiver<()>,
 ) {
     let d = shared.delegate.clone();
@@ -323,6 +373,8 @@ async fn run(
             // channel state is owned here, so the app sees the updates in order
             let mut state = ChannelState::default();
             linked.iter().for_each(|l| set_up(&mut state, l.0, true));
+            // before the app hears of it, so input sent from the callback is not dropped
+            shared.flags.inputs_up.store(state.inputs, Ordering::SeqCst);
             d.on_channels(state);
             let (down_tx, mut down_rx) = mpsc::unbounded_channel();
             let mut inputs_rx = Some(inputs_rx);
@@ -337,7 +389,7 @@ async fn run(
                             shared: sh.clone(),
                         };
                         let start = display_start(&caps);
-                        let (_, rx) = mpsc::channel::<()>(1);
+                        let (_, rx) = mpsc::unbounded_channel::<()>();
                         tasks.spawn(watch(down, ty, drive(s, "display", ch, rx, start)));
                     }
                     SPICE_CHANNEL_CURSOR => {
@@ -346,7 +398,7 @@ async fn run(
                             shared: sh.clone(),
                             last: None,
                         };
-                        let (_, rx) = mpsc::channel::<()>(1);
+                        let (_, rx) = mpsc::unbounded_channel::<()>();
                         tasks.spawn(watch(down, ty, drive(s, "cursor", ch, rx, vec![])));
                     }
                     SPICE_CHANNEL_PLAYBACK => {
@@ -354,14 +406,14 @@ async fn run(
                             st: PlaybackState::default(),
                             shared: sh.clone(),
                         };
-                        let (_, rx) = mpsc::channel::<()>(1);
+                        let (_, rx) = mpsc::unbounded_channel::<()>();
                         tasks.spawn(watch(down, ty, drive(s, "playback", ch, rx, vec![])));
                     }
                     SPICE_CHANNEL_INPUTS => {
                         let Some(rx) = inputs_rx.take() else { continue };
-                        sh.flags.inputs_up.store(true, Ordering::SeqCst);
                         let ch = InputsChan {
                             st: InputsState::default(),
+                            flags: sh.flags.clone(),
                             keymap,
                             held: Vec::new(),
                         };
@@ -495,7 +547,7 @@ async fn drive<S, C>(
     s: S,
     name: &'static str,
     mut ch: C,
-    mut cmds: mpsc::Receiver<C::Cmd>,
+    mut cmds: mpsc::UnboundedReceiver<C::Cmd>,
     start: Vec<Outgoing>,
 ) -> Result<(), SpiceError>
 where
@@ -746,6 +798,7 @@ impl Channel for PlaybackChan {
 
 struct InputsChan {
     st: InputsState,
+    flags: Arc<Flags>,
     keymap: KeymapOptions,
     /// Scancodes down, for `release_all_keys`.
     held: Vec<u32>,
@@ -759,6 +812,7 @@ impl Channel for InputsChan {
     }
 
     fn on_cmd(&mut self, cmd: InputCmd) -> Vec<Outgoing> {
+        self.flags.queued.fetch_sub(1, Ordering::SeqCst);
         match cmd {
             InputCmd::Key(kc, down) => {
                 let Some(sc) = mac_keycode_to_scancode_with(kc, self.keymap) else {
@@ -778,7 +832,11 @@ impl Channel for InputsChan {
                 let flags = self.st.modifiers & (MODIFIER_SCROLL_LOCK | MODIFIER_NUM_LOCK) | caps;
                 self.st.key_modifiers(flags).into_iter().collect()
             }
-            InputCmd::Move(x, y) => self.st.mouse_position(x, y, 0),
+            InputCmd::Move => match self.flags.take_move() {
+                Some((x, y)) => self.st.mouse_position(x, y, 0),
+                None => Vec::new(),
+            },
+            InputCmd::MoveTo(x, y) => self.st.mouse_position(x, y, 0),
             InputCmd::Button(b, down) => {
                 let button = match b {
                     1 => MouseButton::Left,
