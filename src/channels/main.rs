@@ -22,11 +22,31 @@ fn out(ty: u16, body: Vec<u8>) -> Outgoing {
     Outgoing { ty, body }
 }
 
-fn agent_start() -> Outgoing {
-    out(
-        SPICE_MSGC_MAIN_AGENT_START,
-        CLIENT_AGENT_TOKENS.to_le_bytes().to_vec(),
-    )
+/// AGENT_START, then our ANNOUNCE_CAPABILITIES (`request = 1`: the agent answers with its own).
+/// Wire layout: `VDAgentMessage { protocol, type, opaque u64, size }` followed by
+/// `VDAgentAnnounceCapabilities { request, caps[] }`. It spends one token, well within the grant.
+fn agent_start() -> Vec<Outgoing> {
+    let caps = [
+        VD_AGENT_CAP_MONITORS_CONFIG,
+        VD_AGENT_CAP_CLIPBOARD_BY_DEMAND,
+        VD_AGENT_CAP_CLIPBOARD_SELECTION,
+    ]
+    .iter()
+    .fold(0u32, |m, c| m | 1 << c);
+    let mut body = Vec::new();
+    body.extend(VD_AGENT_PROTOCOL.to_le_bytes());
+    body.extend(VD_AGENT_ANNOUNCE_CAPABILITIES.to_le_bytes());
+    body.extend(0u64.to_le_bytes());
+    body.extend(8u32.to_le_bytes());
+    body.extend(1u32.to_le_bytes());
+    body.extend(caps.to_le_bytes());
+    vec![
+        out(
+            SPICE_MSGC_MAIN_AGENT_START,
+            CLIENT_AGENT_TOKENS.to_le_bytes().to_vec(),
+        ),
+        out(SPICE_MSGC_MAIN_AGENT_DATA, body),
+    ]
 }
 
 /// Main-channel specific messages (type >= 101); base messages go through `common::handle`.
@@ -50,7 +70,7 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
                 ));
             }
             if st.agent_connected {
-                res.push(agent_start());
+                res.extend(agent_start());
             }
         }
         SPICE_MSG_MAIN_CHANNELS_LIST => {
@@ -75,12 +95,12 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
         }
         SPICE_MSG_MAIN_AGENT_CONNECTED => {
             st.agent_connected = true;
-            res.push(agent_start());
+            res.extend(agent_start());
         }
         SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS => {
             st.agent_connected = true;
             st.agent_tokens = le32(b, 0)?;
-            res.push(agent_start());
+            res.extend(agent_start());
         }
         SPICE_MSG_MAIN_AGENT_DISCONNECTED => st.agent_connected = false,
         SPICE_MSG_MAIN_AGENT_TOKEN => st.agent_tokens = st.agent_tokens.saturating_add(le32(b, 0)?),

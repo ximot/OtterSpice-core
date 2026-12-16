@@ -64,6 +64,19 @@ pub fn draw_copy_image_type(b: &[u8]) -> Option<u8> {
     b.get((at(p)? as usize).checked_add(8)?).copied()
 }
 
+/// Display caps the client plans to advertise (Task 4); other channels advertise none, in
+/// particular no `SPICE_PLAYBACK_CAP_OPUS`, so playback stays RAW.
+fn caps_for(ty: u8) -> &'static [u32] {
+    const DISPLAY: [u32; 1] = [(1 << SPICE_DISPLAY_CAP_SIZED_STREAM)
+        | (1 << SPICE_DISPLAY_CAP_MONITORS_CONFIG)
+        | (1 << SPICE_DISPLAY_CAP_PREF_COMPRESSION)];
+    if ty == SPICE_CHANNEL_DISPLAY {
+        &DISPLAY
+    } else {
+        &[]
+    }
+}
+
 fn display_init() -> Outgoing {
     // SpiceMsgcDisplayInit (packed): pixmap_cache_id u8, pixmap_cache_size i64 pixels,
     // glz_dictionary_id u8, glz_dictionary_window_size i32 pixels. spice-gtk sizes these in
@@ -205,7 +218,7 @@ where
                 continue;
             };
             let mut s = connect().await.map_err(fail(&format!("connect {name}")))?;
-            link(&mut s, st.session_id, ty, id, &[])
+            link(&mut s, st.session_id, ty, id, caps_for(ty))
                 .await
                 .map_err(|e| format!("link {name}: {e}"))?;
             tasks.spawn(run_channel(

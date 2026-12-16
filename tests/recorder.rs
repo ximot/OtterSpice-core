@@ -54,6 +54,7 @@ async fn serve_main(s: &mut UnixStream) {
         (SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST, vec![2, 0])
     );
     assert_eq!(read_msg(s).await.unwrap().0, SPICE_MSGC_MAIN_AGENT_START);
+    assert_eq!(read_msg(s).await.unwrap().0, SPICE_MSGC_MAIN_AGENT_DATA);
     let list = [&1u32.to_le_bytes()[..], &[SPICE_CHANNEL_DISPLAY, 0]].concat();
     write_msg(s, SPICE_MSG_MAIN_CHANNELS_LIST, &list)
         .await

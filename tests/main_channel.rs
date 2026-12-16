@@ -31,11 +31,15 @@ fn main_init_requests_client_mouse_and_agent() {
         [
             SPICE_MSGC_MAIN_ATTACH_CHANNELS,
             SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST,
-            SPICE_MSGC_MAIN_AGENT_START
+            SPICE_MSGC_MAIN_AGENT_START,
+            SPICE_MSGC_MAIN_AGENT_DATA
         ]
     );
     assert_eq!(out[1].body, SPICE_MOUSE_MODE_CLIENT.to_le_bytes());
     assert_eq!(out[2].body, CLIENT_AGENT_TOKENS.to_le_bytes());
+    // VDAgentMessage{protocol 1, ANNOUNCE_CAPABILITIES 6, opaque 0, size 8} + request 1 + caps
+    // (MONITORS_CONFIG | CLIPBOARD_BY_DEMAND | CLIPBOARD_SELECTION = bits 1, 5, 6)
+    assert_eq!(out[3].body, u32s(&[1, 6, 0, 0, 8, 1, 0b0110_0010]));
     assert_eq!(
         (
             st.session_id,
@@ -80,7 +84,10 @@ fn main_tracks_channels_mouse_mode_and_agent() {
         &mut st,
     )
     .unwrap();
-    assert_eq!(types(&out), [SPICE_MSGC_MAIN_AGENT_START]);
+    assert_eq!(
+        types(&out),
+        [SPICE_MSGC_MAIN_AGENT_START, SPICE_MSGC_MAIN_AGENT_DATA]
+    );
     assert_eq!((st.agent_connected, st.agent_tokens), (true, 7));
     handle_main((SPICE_MSG_MAIN_AGENT_TOKEN, &3u32.to_le_bytes()), &mut st).unwrap();
     assert_eq!(st.agent_tokens, 10);
@@ -147,20 +154,33 @@ fn fixture(chan: &str, ty: u16) -> Vec<u8> {
 }
 
 #[test]
-fn recorded_main_init_answers_attach_and_client_mouse() {
+fn recorded_main_init_answers_attach_mouse_and_agent() {
     let mut st = MainState::default();
     let init = fixture("main", SPICE_MSG_MAIN_INIT);
     let out = handle_main((SPICE_MSG_MAIN_INIT, &init), &mut st).unwrap();
+    // the recorded guest runs spice-vdagent
+    assert!(st.agent_connected);
+    assert_ne!(st.session_id, 0);
     assert_eq!(
-        &types(&out)[..2],
+        types(&out),
         [
             SPICE_MSGC_MAIN_ATTACH_CHANNELS,
-            SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST
+            SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST,
+            SPICE_MSGC_MAIN_AGENT_START,
+            SPICE_MSGC_MAIN_AGENT_DATA
         ]
     );
-    // AGENT_START exactly when the recorded guest had an agent
-    assert_eq!(out.len() == 3, st.agent_connected);
-    assert_ne!(st.session_id, 0);
+}
+
+#[test]
+fn recorded_agent_announces_capabilities_to_us() {
+    // VDAgentMessage header: protocol 1, type ANNOUNCE_CAPABILITIES (6), then request = 0 (a reply)
+    let a = fixture("main", SPICE_MSG_MAIN_AGENT_DATA);
+    assert_eq!((le(&a, 0), le(&a, 4), le(&a, 20)), (1, 6, 0));
+}
+
+fn le(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 #[test]
@@ -213,4 +233,36 @@ fn set_ack_with_zero_window_disables_acks() {
     let out = common::handle((SPICE_MSG_SET_ACK, &u32s(&[2, 0])), &mut ack).unwrap();
     assert_eq!(types(&out), [SPICE_MSGC_ACK_SYNC]);
     assert!((0..50).all(|_| common::handle((200, &[]), &mut ack).unwrap().is_empty()));
+}
+
+#[test]
+fn recorded_playback_start_is_48k_stereo_s16() {
+    // SpiceMsgPlaybackStart: channels u32, format u16 (SPICE_AUDIO_FMT_S16 = 1), frequency u32, time u32
+    let b = fixture("playback", SPICE_MSG_PLAYBACK_START);
+    assert_eq!(
+        (le(&b, 0), u16::from_le_bytes([b[4], b[5]]), le(&b, 6)),
+        (2, 1, 48000)
+    );
+}
+
+#[test]
+fn recorded_display_has_lz_rgb_first_frame_and_bitmaps() {
+    use otterspice_core::recorder::draw_copy_image_type;
+    let dir = format!(
+        "{}/tests/fixtures/rec-linux/display",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut names: Vec<_> = std::fs::read_dir(dir.clone())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with("-304.bin"))
+        .collect();
+    names.sort();
+    let kinds: Vec<_> = names
+        .iter()
+        .map(|n| draw_copy_image_type(&std::fs::read(format!("{dir}/{n}")).unwrap()))
+        .collect();
+    // SPICE_IMAGE_TYPE_LZ_RGB = 101 for the initial full frame, BITMAP = 0 for later updates
+    assert_eq!(kinds[0], Some(101));
+    assert!(kinds[1..].iter().all(|k| *k == Some(0)));
 }
