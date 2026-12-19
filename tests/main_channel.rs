@@ -300,3 +300,16 @@ fn recorded_display_has_lz_rgb_first_frame_and_bitmaps() {
     assert_eq!(kinds[0], Some(101));
     assert!(kinds[1..].iter().all(|k| *k == Some(0)));
 }
+
+#[test]
+fn mouse_mode_offering_client_later_requests_it() {
+    // Session opened before the guest agent: server mode only, then the agent makes client mode available.
+    let mut st = MainState::default();
+    let out = handle_main((SPICE_MSG_MAIN_MOUSE_MODE, &[3, 0, 1, 0]), &mut st).unwrap();
+    assert_eq!(types(&out), vec![SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST]);
+    assert_eq!(out[0].body, SPICE_MOUSE_MODE_CLIENT.to_le_bytes());
+    let out = handle_main((SPICE_MSG_MAIN_MOUSE_MODE, &[3, 0, 2, 0]), &mut st).unwrap();
+    assert!(out.is_empty(), "already in client mode");
+    let out = handle_main((SPICE_MSG_MAIN_MOUSE_MODE, &[1, 0, 1, 0]), &mut st).unwrap();
+    assert!(out.is_empty(), "client mode not offered");
+}

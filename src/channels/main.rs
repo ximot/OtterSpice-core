@@ -75,10 +75,18 @@ pub fn handle_main(msg: (u16, &[u8]), st: &mut MainState) -> Result<Vec<Outgoing
         }
         SPICE_MSG_MAIN_MOUSE_MODE => {
             // supported_modes u16, current_mode u16
-            let cur = b
-                .get(2..4)
+            let m = b
+                .get(0..4)
                 .ok_or(SpiceError::Malformed("short MOUSE_MODE"))?;
-            st.mouse_mode = u32::from(u16::from_le_bytes([cur[0], cur[1]]));
+            let (supported, cur) = (u16::from_le_bytes([m[0], m[1]]), u16::from_le_bytes([m[2], m[3]]));
+            st.mouse_mode = u32::from(cur);
+            // Client mode often appears only once the guest agent starts, after INIT.
+            if supported & SPICE_MOUSE_MODE_CLIENT != 0 && cur != SPICE_MOUSE_MODE_CLIENT {
+                res.push(out(
+                    SPICE_MSGC_MAIN_MOUSE_MODE_REQUEST,
+                    SPICE_MOUSE_MODE_CLIENT.to_le_bytes().to_vec(),
+                ));
+            }
         }
         SPICE_MSG_MAIN_AGENT_CONNECTED => {
             st.agent.on_connected(None);
